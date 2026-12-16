@@ -1,0 +1,1522 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pi 控制台</title>
+  <style>
+    :root,
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --pi-bg: #111216;
+      --pi-surface: #181a20;
+      --pi-surface-2: #1f222a;
+      --pi-border: rgba(255, 255, 255, 0.08);
+      --pi-border-strong: rgba(255, 255, 255, 0.14);
+      --pi-fg: #e8eaef;
+      --pi-muted: #8b92a5;
+      --pi-dim: #666d80;
+      --pi-accent: #638cff;
+      --pi-accent-bg: rgba(99, 140, 255, 0.14);
+      --pi-accent-fg: #ffffff;
+      --pi-think: #9b87f5;
+      --pi-ok: #22c55e;
+      --pi-err: #ef4444;
+      --pi-code-bg: rgba(255, 255, 255, 0.06);
+      --pi-pre-bg: #0c0d11;
+      --pi-user-bg: #1c1f28;
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --pi-bg: #f7f8fa;
+      --pi-surface: #ffffff;
+      --pi-surface-2: #f0f2f6;
+      --pi-border: rgba(15, 23, 42, 0.09);
+      --pi-border-strong: rgba(15, 23, 42, 0.16);
+      --pi-fg: #111827;
+      --pi-muted: #64748b;
+      --pi-dim: #94a3b8;
+      --pi-accent: #3b66f5;
+      --pi-accent-bg: rgba(59, 102, 245, 0.1);
+      --pi-accent-fg: #ffffff;
+      --pi-think: #7c3aed;
+      --pi-ok: #16a34a;
+      --pi-err: #dc2626;
+      --pi-code-bg: rgba(15, 23, 42, 0.06);
+      --pi-pre-bg: #f1f5f9;
+      --pi-user-bg: #eef2ff;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      overflow: hidden;
+      background: var(--pi-bg);
+      color: var(--pi-fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 13px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      max-width: 780px;
+      margin: 0 auto;
+    }
+
+    /* Sticky Top Chrome */
+    .chrome {
+      flex-shrink: 0;
+      padding: 10px 14px 10px;
+      border-bottom: 1px solid var(--pi-border);
+      background: var(--pi-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 10;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; }
+    .brand h1 { margin: 0; font-size: 14px; font-weight: 600; color: var(--pi-fg); }
+
+    .tabs { display: flex; gap: 4px; background: var(--pi-surface); padding: 2px; border-radius: 8px; border: 1px solid var(--pi-border); }
+    .tab-btn {
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--pi-muted);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--pi-surface-2);
+      color: var(--pi-fg);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    }
+
+    .monitor-controls { display: flex; gap: 6px; align-items: center; }
+    .status-strip {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--pi-muted);
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--pi-surface);
+      border: 1px solid var(--pi-border);
+    }
+    .status-strip.show { display: flex; }
+
+    .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--pi-dim);
+      flex-shrink: 0;
+    }
+    .dot.working {
+      background: var(--pi-ok);
+      box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
+      animation: pulse 1.5s infinite;
+    }
+    .dot.idle { background: var(--pi-accent); }
+    .dot.error, .dot.aborted { background: var(--pi-err); }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+
+    .tag {
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 5px;
+      background: var(--pi-surface-2);
+      border: 1px solid var(--pi-border);
+      color: var(--pi-muted);
+    }
+
+    /* Main Scroll Area */
+    .pane { display: none; flex: 1; min-height: 0; position: relative; }
+    .pane.active { display: flex; flex-direction: column; }
+
+    .scroll-area {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      scroll-behavior: auto;
+    }
+
+    /* Floating Jump-to-Bottom Button */
+    .jump-bottom {
+      position: absolute;
+      right: 16px;
+      bottom: 14px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--pi-border-strong);
+      background: var(--pi-surface-2);
+      color: var(--pi-fg);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+      display: none;
+      z-index: 20;
+    }
+    .jump-bottom.show { display: inline-flex; align-items: center; gap: 4px; }
+    .jump-bottom:hover { border-color: var(--pi-accent); }
+
+    /* Antigravity-style User Prompt Card */
+    .turn-user {
+      background: var(--pi-user-bg);
+      border: 1px solid var(--pi-border-strong);
+      border-radius: 12px;
+      padding: 10px 13px;
+    }
+    .turn-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--pi-muted);
+      margin-bottom: 6px;
+    }
+    .turn-meta strong { color: var(--pi-fg); font-weight: 600; }
+
+    /* Antigravity-style Assistant Timeline */
+    .turn-assistant {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 2px 2px 4px;
+      min-width: 0;
+    }
+
+    details.agy-worked {
+      border-radius: 8px;
+      min-width: 0;
+    }
+    details.agy-worked > summary {
+      list-style: none;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--pi-muted);
+      user-select: none;
+      padding: 3px 0;
+    }
+    details.agy-worked > summary::-webkit-details-marker { display: none; }
+    details.agy-worked > summary:hover { color: var(--pi-fg); }
+    details.agy-worked[open] > summary .chev { transform: rotate(90deg); }
+    .worked-inner {
+      margin-top: 6px;
+      padding-left: 10px;
+      border-left: 1px solid var(--pi-border-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .progress-note {
+      padding: 6px 10px;
+      margin: 2px 0;
+      border-radius: 7px;
+      background: var(--pi-surface);
+      border: 1px solid var(--pi-border);
+      font-size: 12.5px;
+      color: var(--pi-muted);
+    }
+    .progress-note strong, .progress-note code { color: var(--pi-fg); }
+
+    /* Thought Disclosure */
+    details.agy-disclosure {
+      border-radius: 8px;
+    }
+    details.agy-disclosure > summary {
+      list-style: none;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--pi-muted);
+      user-select: none;
+      padding: 2px 0;
+    }
+    details.agy-disclosure > summary::-webkit-details-marker { display: none; }
+    details.agy-disclosure > summary:hover { color: var(--pi-fg); }
+    .sparkle { color: var(--pi-think); font-size: 12px; }
+    .chev { font-size: 10px; opacity: 0.7; transition: transform 0.12s ease; }
+    details.agy-disclosure[open] > summary .chev { transform: rotate(90deg); }
+
+    .think-body {
+      margin-top: 6px;
+      padding: 8px 11px;
+      border-left: 2px solid var(--pi-think);
+      background: var(--pi-surface);
+      border-radius: 0 8px 8px 0;
+      font-size: 12px;
+      color: var(--pi-muted);
+      max-height: 260px;
+      overflow-y: auto;
+    }
+    .think-body.md { font-size: 12px; color: var(--pi-muted); line-height: 1.55; }
+    .think-body.md strong, .think-body.md h1, .think-body.md h2, .think-body.md h3 { color: var(--pi-fg); }
+
+    /* Antigravity-style Single-Line Expandable Tool Timeline */
+    .tool-timeline {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      margin-top: 4px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    details.tool-item {
+      border-radius: 6px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    details.tool-item > summary.tool-row {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      color: var(--pi-muted);
+      padding: 3px 5px;
+      border-radius: 6px;
+      min-width: 0;
+      max-width: 100%;
+      overflow: hidden;
+      user-select: none;
+    }
+    details.tool-item > summary.tool-row::-webkit-details-marker { display: none; }
+    details.tool-item > summary.tool-row:hover { background: var(--pi-surface); }
+    details.tool-item[open] > summary.tool-row { background: var(--pi-surface); }
+    details.tool-item[open] > summary.tool-row .tool-chev { transform: rotate(90deg); }
+    .tool-chev { font-size: 9px; opacity: 0.65; transition: transform 0.12s ease; flex-shrink: 0; }
+    .tool-detail-box {
+      margin: 3px 0 6px 14px;
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--pi-pre-bg);
+      border: 1px solid var(--pi-border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .tool-detail-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--pi-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    .tool-detail-pre {
+      margin: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: var(--pi-fg);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+    .tool-verb {
+      color: var(--pi-muted);
+      flex-shrink: 0;
+      font-weight: 500;
+    }
+    .tool-target {
+      color: var(--pi-fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      background: var(--pi-code-bg);
+      padding: 1px 6px;
+      border-radius: 4px;
+      min-width: 0;
+      flex: 0 1 auto;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .tool-dur {
+      margin-left: auto;
+      font-size: 11px;
+      color: var(--pi-dim);
+      flex-shrink: 0;
+    }
+    .tool-row.running .tool-verb { color: var(--pi-ok); }
+    .tool-row.error .tool-verb { color: var(--pi-err); }
+
+    /* Rendered Markdown Typography */
+    .md {
+      color: var(--pi-fg);
+      font-size: 13px;
+      line-height: 1.62;
+      word-break: break-word;
+    }
+    .md > *:first-child { margin-top: 0; }
+    .md > *:last-child { margin-bottom: 0; }
+    .md p { margin: 0 0 8px; }
+    .md h1, .md h2, .md h3, .md h4 {
+      margin: 14px 0 6px;
+      font-weight: 600;
+      line-height: 1.35;
+      color: var(--pi-fg);
+    }
+    .md h1 { font-size: 16px; }
+    .md h2 { font-size: 14.5px; border-bottom: 1px solid var(--pi-border); padding-bottom: 4px; }
+    .md h3 { font-size: 13.5px; }
+    .md ul, .md ol { margin: 4px 0 10px; padding-left: 20px; }
+    .md li { margin: 3px 0; }
+    .md strong { font-weight: 600; color: var(--pi-fg); }
+    .md code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--pi-code-bg);
+      color: var(--pi-fg);
+    }
+    .md pre {
+      margin: 8px 0 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--pi-pre-bg);
+      border: 1px solid var(--pi-border);
+      overflow-x: auto;
+    }
+    .md pre code {
+      padding: 0;
+      background: transparent;
+      font-size: 12px;
+      line-height: 1.5;
+      display: block;
+    }
+    .md blockquote {
+      margin: 8px 0;
+      padding: 4px 10px;
+      border-left: 3px solid var(--pi-accent);
+      color: var(--pi-muted);
+      background: var(--pi-surface);
+      border-radius: 0 6px 6px 0;
+    }
+    .md hr { border: none; border-top: 1px solid var(--pi-border); margin: 12px 0; }
+    .md table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 8px 0 10px;
+      font-size: 12px;
+    }
+    .md th, .md td {
+      border: 1px solid var(--pi-border);
+      padding: 5px 8px;
+      text-align: left;
+    }
+    .md th { background: var(--pi-surface); font-weight: 600; }
+
+    .empty {
+      text-align: center;
+      padding: 36px 18px;
+      color: var(--pi-muted);
+      border: 1px dashed var(--pi-border-strong);
+      border-radius: 12px;
+      margin-top: 12px;
+    }
+    .empty strong { color: var(--pi-fg); display: block; margin-bottom: 6px; font-size: 13.5px; }
+
+    /* Settings Form */
+    .card {
+      background: var(--pi-surface);
+      border: 1px solid var(--pi-border);
+      border-radius: 10px;
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--pi-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+    }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--pi-fg);
+      display: flex;
+      justify-content: space-between;
+    }
+    .hint { font-size: 11px; color: var(--pi-muted); }
+
+    input[type="text"], select {
+      width: 100%;
+      padding: 6px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--pi-border-strong);
+      background: var(--pi-surface);
+      color: var(--pi-fg);
+      font-size: 12.5px;
+      outline: none;
+    }
+    select option, select optgroup { background: var(--pi-surface); color: var(--pi-fg); }
+    input[type="text"]:focus, select:focus { border-color: var(--pi-accent); }
+
+    .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .switch-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--pi-accent); cursor: pointer; }
+
+    .seg { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+    .seg button {
+      padding: 6px 2px;
+      border-radius: 6px;
+      border: 1px solid var(--pi-border-strong);
+      background: var(--pi-bg);
+      color: var(--pi-muted);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .seg button.active {
+      background: var(--pi-accent);
+      border-color: var(--pi-accent);
+      color: var(--pi-accent-fg);
+      font-weight: 600;
+    }
+
+    .actions { display: flex; gap: 8px; }
+    button.primary, button.secondary {
+      padding: 7px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    button.primary { flex: 1; background: var(--pi-accent); color: var(--pi-accent-fg); }
+    button.secondary { background: var(--pi-surface); border-color: var(--pi-border-strong); color: var(--pi-fg); }
+    button.secondary:hover { border-color: var(--pi-accent); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .status-box {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--pi-border);
+      background: var(--pi-surface);
+      color: var(--pi-fg);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      display: none;
+    }
+    .status-box.show { display: block; }
+    .status-box.ok { border-color: rgba(34, 197, 94, 0.5); color: var(--pi-ok); }
+    .status-box.err { border-color: rgba(239, 68, 68, 0.5); color: var(--pi-err); }
+    .footer-meta { font-size: 11px; color: var(--pi-muted); word-break: break-all; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="chrome">
+      <div class="topbar">
+        <div class="brand">
+          <h1>Pi 控制台</h1>
+        </div>
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="monitor">实时对话</button>
+          <button class="tab-btn" data-tab="settings">配置</button>
+        </div>
+      </div>
+
+      <div id="monitorChrome" style="display:flex;flex-direction:column;gap:7px;">
+        <div class="monitor-controls">
+          <select id="sessionSelect" aria-label="选择会话"></select>
+          <button class="secondary" id="clearHistoryBtn" type="button" style="white-space:nowrap;">清空历史</button>
+        </div>
+
+        <div id="statusStrip" class="status-strip">
+          <div class="row">
+            <span class="dot" id="stateDot"></span>
+            <strong id="stateLabel" style="color:var(--pi-fg);">待命</strong>
+            <span class="tag" id="modelTag"></span>
+            <span class="tag" id="thinkingTag"></span>
+            <span class="tag" id="accessTag"></span>
+          </div>
+          <div class="row">
+            <span id="metaStats"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Pane 1: Live Monitor -->
+    <div class="pane active" id="pane-monitor">
+      <div class="scroll-area" id="scrollArea"></div>
+      <button class="jump-bottom" id="jumpBottomBtn" type="button">↓ 回到底部</button>
+    </div>
+
+    <!-- Pane 2: Settings -->
+    <div class="pane" id="pane-settings">
+      <div class="scroll-area">
+        <section class="card">
+          <p class="card-title">网络代理 (Proxy)</p>
+          <div class="switch-row">
+            <div>
+              <div><strong>启用代理</strong></div>
+              <div class="hint">自动注入 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 给 Pi 进程</div>
+            </div>
+            <input id="proxyEnabled" type="checkbox" />
+          </div>
+          <div class="field">
+            <label for="proxyUrl">代理地址</label>
+            <input id="proxyUrl" type="text" placeholder="例如 http://127.0.0.1:20808" />
+          </div>
+          <div class="field">
+            <label for="noProxy">NO_PROXY（直连地址）</label>
+            <input id="noProxy" type="text" placeholder="localhost,127.0.0.1,::1" />
+          </div>
+        </section>
+
+        <section class="card">
+          <p class="card-title">默认模型与思考强度</p>
+          <div class="field">
+            <label for="modelSelect">
+              <span>默认模型（来自本机 pi --list-models）</span>
+              <span class="hint" id="modelCount">加载中...</span>
+            </label>
+            <select id="modelSelect"></select>
+          </div>
+          <div class="field">
+            <label for="defaultModel">或手动指定模型 ID</label>
+            <input id="defaultModel" type="text" placeholder="provider/model-id，如 openai-codex/gpt-6.3-astra" />
+          </div>
+          <div class="field">
+            <label>默认思考强度 (Thinking Level)</label>
+            <div class="seg" id="thinkingSeg"></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <p class="card-title">默认权限策略</p>
+          <div class="field">
+            <label for="defaultAccess">默认工具权限（单次调用可覆盖）</label>
+            <select id="defaultAccess">
+              <option value="read-only">read-only（推荐，仅读文件，适合审查）</option>
+              <option value="workspace-write">workspace-write（可改代码、跑测试）</option>
+              <option value="no-tools">no-tools（纯对话推理）</option>
+            </select>
+          </div>
+          <div class="switch-row">
+            <div>
+              <div><strong>禁用 Pi 扩展 (--no-extensions)</strong></div>
+              <div class="hint">加快冷启动速度，避免交互式 TUI 扩展阻塞 RPC</div>
+            </div>
+            <input id="noExtensions" type="checkbox" />
+          </div>
+        </section>
+
+        <div class="actions">
+          <button class="primary" id="saveBtn">保存配置</button>
+          <button class="secondary" id="testBtn" style="flex:1;">测试 RPC 连通性</button>
+        </div>
+
+        <div class="status-box" id="statusBox"></div>
+        <div class="footer-meta" id="footerMeta"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    const HOST_CONV_ID = (new URLSearchParams(window.location.search).get("conversationId") || "").trim().toLowerCase();
+    let selectedThinking = "high";
+    let lastStateStamp = -1;
+    let selectedSessionKey = HOST_CONV_ID ? "__current__" : "__auto__";
+    let cachedSessions = [];
+    let autoFollow = true;
+    const openDisclosures = new Set();
+    const closedDisclosures = new Set();
+
+    function belongsToHostConv(s) {
+      if (!HOST_CONV_ID || !s) return false;
+      const cid = String(s.conversationId || "").toLowerCase();
+      const sk = String(s.session || "").toLowerCase();
+      return cid === HOST_CONV_ID || sk === HOST_CONV_ID || sk.startsWith(HOST_CONV_ID + "-");
+    }
+
+    const scrollArea = document.getElementById("scrollArea");
+    const jumpBottomBtn = document.getElementById("jumpBottomBtn");
+
+    // Track whether user stays near bottom (smart auto-scroll)
+    scrollArea.addEventListener("scroll", () => {
+      const dist = scrollArea.scrollHeight - scrollArea.scrollTop - scrollArea.clientHeight;
+      autoFollow = dist < 90;
+      jumpBottomBtn.classList.toggle("show", !autoFollow && scrollArea.scrollHeight > scrollArea.clientHeight + 120);
+    });
+
+    jumpBottomBtn.onclick = () => {
+      autoFollow = true;
+      scrollArea.scrollTop = scrollArea.scrollHeight;
+      jumpBottomBtn.classList.remove("show");
+    };
+
+    function maybeScrollToBottom() {
+      if (autoFollow) {
+        requestAnimationFrame(() => {
+          scrollArea.scrollTop = scrollArea.scrollHeight;
+        });
+      }
+    }
+
+    // Adaptive Dark/Light theme detection
+    function detectIsLightColor(val) {
+      if (!val || typeof val !== "string") return null;
+      const s = val.trim();
+      let r, g, b;
+      const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+      if (hex) {
+        const h = hex[1];
+        if (h.length === 3) {
+          r = parseInt(h[0] + h[0], 16); g = parseInt(h[1] + h[1], 16); b = parseInt(h[2] + h[2], 16);
+        } else {
+          r = parseInt(h.slice(0, 2), 16); g = parseInt(h.slice(2, 4), 16); b = parseInt(h.slice(4, 6), 16);
+        }
+      } else {
+        const rgb = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+        if (rgb) {
+          r = Number(rgb[1]); g = Number(rgb[2]); b = Number(rgb[3]);
+        } else {
+          const hsl = s.match(/(\d+(?:\.\d+)?)\s*%?\s*,?\s*(\d+(?:\.\d+)?)%\s*,?\s*(\d+(?:\.\d+)?)%/);
+          if (hsl) return Number(hsl[3]) > 55;
+        }
+      }
+      if (r === undefined) return null;
+      return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.55;
+    }
+
+    window.addEventListener("message", (event) => {
+      if (event.data && event.data.type === "theme-change") {
+        const vars = (event.data.payload && event.data.payload.cssVariables) || {};
+        const bg = vars["--background"] || vars["--vscode-sideBar-background"];
+        const isLight = detectIsLightColor(bg);
+        if (isLight !== null) {
+          document.documentElement.setAttribute("data-theme", isLight ? "light" : "dark");
+        }
+        if (bg && /^#|^rgb/i.test(bg.trim())) {
+          document.documentElement.style.setProperty("--pi-bg", bg.trim());
+        }
+      }
+    });
+
+    // Tabs
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".pane").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        const tab = btn.dataset.tab;
+        document.getElementById(`pane-${tab}`).classList.add("active");
+        document.getElementById("monitorChrome").style.display = tab === "monitor" ? "flex" : "none";
+      };
+    });
+
+    // XSS-safe zero-dependency Markdown renderer
+    function escHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderInline(raw) {
+      const codeSlots = [];
+      let s = escHtml(raw).replace(/`([^`\n]+)`/g, (_, code) => {
+        const idx = codeSlots.push(`<code>${code}</code>`) - 1;
+        return `\u0000CODE${idx}\u0000`;
+      });
+      s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      s = s.replace(/(^|[\s(（])\*([^*\n]+)\*(?=[\s).,。，；：!?]|$)/g, "$1<em>$2</em>");
+      s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+      s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSlots[Number(i)]);
+      return s;
+    }
+
+    function renderMarkdown(text) {
+      const src = String(text || "").replace(/\r\n/g, "\n");
+      const lines = src.split("\n");
+      const out = [];
+      let i = 0;
+
+      while (i < lines.length) {
+        const line = lines[i];
+
+        // Fenced code block
+        const fence = line.match(/^```(.*)$/);
+        if (fence) {
+          const codeLines = [];
+          i++;
+          while (i < lines.length && !lines[i].startsWith("```")) {
+            codeLines.push(lines[i]);
+            i++;
+          }
+          if (i < lines.length) i++;
+          out.push(`<pre><code>${escHtml(codeLines.join("\n"))}</code></pre>`);
+          continue;
+        }
+
+        // Blank line
+        if (!line.trim()) { i++; continue; }
+
+        // Horizontal rule
+        if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
+          out.push("<hr />");
+          i++;
+          continue;
+        }
+
+        // Heading
+        const h = line.match(/^(#{1,4})\s+(.+)$/);
+        if (h) {
+          const lvl = h[1].length;
+          out.push(`<h${lvl}>${renderInline(h[2].trim())}</h${lvl}>`);
+          i++;
+          continue;
+        }
+
+        // Table
+        if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+          const parseRow = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+          const headers = parseRow(line);
+          i += 2;
+          const rows = [];
+          while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+            rows.push(parseRow(lines[i]));
+            i++;
+          }
+          const thead = `<thead><tr>${headers.map((c) => `<th>${renderInline(c)}</th>`).join("")}</tr></thead>`;
+          const tbody = `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`).join("")}</tbody>`;
+          out.push(`<table>${thead}${tbody}</table>`);
+          continue;
+        }
+
+        // Blockquote
+        if (line.startsWith(">")) {
+          const qLines = [];
+          while (i < lines.length && lines[i].startsWith(">")) {
+            qLines.push(lines[i].replace(/^>\s?/, ""));
+            i++;
+          }
+          out.push(`<blockquote>${qLines.map((l) => renderInline(l)).join("<br />")}</blockquote>`);
+          continue;
+        }
+
+        // Unordered list
+        if (/^\s*[-*+]\s+/.test(line)) {
+          const items = [];
+          while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+            items.push(lines[i].replace(/^\s*[-*+]\s+/, ""));
+            i++;
+          }
+          out.push(`<ul>${items.map((it) => `<li>${renderInline(it)}</li>`).join("")}</ul>`);
+          continue;
+        }
+
+        // Ordered list
+        if (/^\s*\d+\.\s+/.test(line)) {
+          const items = [];
+          while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+            items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
+            i++;
+          }
+          out.push(`<ol>${items.map((it) => `<li>${renderInline(it)}</li>`).join("")}</ol>`);
+          continue;
+        }
+
+        // Paragraph
+        const pLines = [];
+        while (
+          i < lines.length &&
+          lines[i].trim() &&
+          !lines[i].startsWith("```") &&
+          !/^#{1,4}\s+/.test(lines[i]) &&
+          !lines[i].startsWith(">") &&
+          !/^\s*[-*+]\s+/.test(lines[i]) &&
+          !/^\s*\d+\.\s+/.test(lines[i]) &&
+          !/^\s*([-*_])\1{2,}\s*$/.test(lines[i])
+        ) {
+          pLines.push(lines[i]);
+          i++;
+        }
+        out.push(`<p>${pLines.map((l) => renderInline(l)).join("<br />")}</p>`);
+      }
+      return out.join("");
+    }
+
+    // Tool row verb mapping (Antigravity style)
+    function toolVerb(name) {
+      const m = {
+        read: "Analyzed",
+        grep: "Searched",
+        find: "Found",
+        ls: "Listed",
+        edit: "Edited",
+        write: "Created",
+        bash: "Executed",
+      };
+      return m[String(name || "").toLowerCase()] || name || "Tool";
+    }
+
+    function fmtDuration(ms) {
+      if (!ms || ms < 0) return "";
+      if (ms < 1000) return `${ms}ms`;
+      const totalSec = Math.round(ms / 1000);
+      if (totalSec < 60) return `${totalSec}s`;
+      const m = Math.floor(totalSec / 60);
+      const s = totalSec % 60;
+      return s ? `${m}m ${s}s` : `${m}m`;
+    }
+
+    function fmtLiveTimerText(el, now) {
+      const since = Number(el.dataset.liveSince || 0);
+      if (!since) return;
+      const elapsedSec = Math.max(1, Math.floor((now - since) / 1000));
+      const formatted = fmtDuration(elapsedSec * 1000);
+      const kind = el.dataset.liveFmt;
+      if (kind === "turn") {
+        el.textContent = `实时输出中 · ${formatted}`;
+      } else if (kind === "think") {
+        el.textContent = `Thinking for ${formatted}...`;
+      } else if (kind === "tool") {
+        el.textContent = `${formatted}...`;
+      } else if (kind === "worked") {
+        const suffix = el.dataset.liveSuffix || "";
+        el.textContent = `Working for ${formatted}${suffix}`;
+      }
+    }
+
+    function tickLiveTimers() {
+      const els = document.querySelectorAll("[data-live-since]");
+      if (!els.length) return;
+      const now = Date.now();
+      els.forEach((el) => fmtLiveTimerText(el, now));
+    }
+
+    function fmtTime(ts) {
+      if (!ts) return "";
+      return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    }
+
+    function stateText(s) {
+      const map = { working: "执行中", idle: "待命", starting: "启动中", aborted: "已中止", exited: "已关闭", error: "出错" };
+      return map[s] || s || "未知";
+    }
+
+    function createDisclosure(id, summaryHtml, bodyEl, defaultOpen = false) {
+      const det = document.createElement("details");
+      det.className = "agy-disclosure";
+      det.open = openDisclosures.has(id) ? true : defaultOpen;
+      const sum = document.createElement("summary");
+      sum.innerHTML = summaryHtml;
+      det.append(sum, bodyEl);
+      det.addEventListener("toggle", () => {
+        if (det.open) openDisclosures.add(id);
+        else openDisclosures.delete(id);
+      });
+      return det;
+    }
+
+    function buildSingleToolItem(t, itemId) {
+      const det = document.createElement("details");
+      det.className = "tool-item";
+      det.open = openDisclosures.has(itemId);
+      det.addEventListener("toggle", () => {
+        if (det.open) openDisclosures.add(itemId);
+        else openDisclosures.delete(itemId);
+      });
+
+      const row = document.createElement("summary");
+      row.className = `tool-row ${t.status || ""}`;
+
+      const chev = document.createElement("span");
+      chev.className = "tool-chev";
+      chev.textContent = "▶";
+      row.appendChild(chev);
+
+      const verb = document.createElement("span");
+      verb.className = "tool-verb";
+      verb.textContent = toolVerb(t.name);
+      row.appendChild(verb);
+
+      if (t.detail) {
+        const tgt = document.createElement("span");
+        tgt.className = "tool-target";
+        tgt.textContent = t.detail;
+        tgt.title = t.detail;
+        row.appendChild(tgt);
+      }
+
+      const dur = document.createElement("span");
+      dur.className = "tool-dur";
+      if (t.status === "running" && t.startedAt) {
+        dur.dataset.liveSince = String(t.startedAt);
+        dur.dataset.liveFmt = "tool";
+        fmtLiveTimerText(dur, Date.now());
+      } else {
+        dur.textContent = t.status === "running" ? "running..." : fmtDuration(t.durationMs);
+      }
+      row.appendChild(dur);
+      det.appendChild(row);
+
+      const box = document.createElement("div");
+      box.className = "tool-detail-box";
+      if (t.argsText) {
+        const lbl = document.createElement("div");
+        lbl.className = "tool-detail-label";
+        lbl.textContent = "Input";
+        const pre = document.createElement("pre");
+        pre.className = "tool-detail-pre";
+        pre.textContent = t.argsText;
+        box.append(lbl, pre);
+      }
+      const outLbl = document.createElement("div");
+      outLbl.className = "tool-detail-label";
+      outLbl.textContent = t.status === "error" ? "Error Output" : "Output";
+      const outPre = document.createElement("pre");
+      outPre.className = "tool-detail-pre";
+      outPre.textContent =
+        t.output || (t.status === "running" ? "(running...)" : "(no output captured)");
+      box.append(outLbl, outPre);
+
+      det.appendChild(box);
+      return det;
+    }
+
+    function buildToolTimeline(tools, discId) {
+      const wrap = document.createElement("div");
+      wrap.className = "tool-timeline";
+      tools.forEach((t, tIdx) => {
+        wrap.appendChild(buildSingleToolItem(t, `${discId}-item-${t.id || tIdx}`));
+      });
+      return wrap;
+    }
+
+    function countToolsInTimeline(steps) {
+      let n = 0;
+      for (const s of steps) {
+        if (s.type === "tools" && Array.isArray(s.items)) n += s.items.length;
+      }
+      return n;
+    }
+
+    function estimateWorkDurationMs(steps) {
+      let total = 0;
+      for (const s of steps) {
+        if (s.type === "thinking") total += Number(s.durationMs || 0);
+        else if (s.type === "tools" && Array.isArray(s.items)) {
+          for (const t of s.items) total += Number(t.durationMs || 0);
+        }
+      }
+      return total;
+    }
+
+    function appendFlatWorkSteps(container, steps, prefix) {
+      steps.forEach((step, sIdx) => {
+        if (step.type === "thinking") {
+          const tb = document.createElement("div");
+          tb.className = "think-body md";
+          tb.innerHTML = renderMarkdown(step.text || "Thinking...");
+          const det = document.createElement("details");
+          det.className = "agy-disclosure";
+          const discId = `${prefix}-th-${step.id || sIdx}`;
+          det.open = openDisclosures.has(discId);
+          det.addEventListener("toggle", () => {
+            if (det.open) openDisclosures.add(discId);
+            else openDisclosures.delete(discId);
+          });
+          const sum = document.createElement("summary");
+          const sp = document.createElement("span");
+          sp.className = "sparkle";
+          sp.textContent = "✦";
+          const lbl = document.createElement("span");
+          if (step.active && step.startedAt) {
+            lbl.dataset.liveSince = String(step.startedAt);
+            lbl.dataset.liveFmt = "think";
+            fmtLiveTimerText(lbl, Date.now());
+          } else {
+            const sec = step.durationMs ? ` for ${fmtDuration(step.durationMs)}` : "";
+            lbl.textContent = step.active ? `Thinking${sec}...` : `Thought${sec}`;
+          }
+          const ch = document.createElement("span");
+          ch.className = "chev";
+          ch.textContent = "▶";
+          sum.append(sp, lbl, ch);
+          det.append(sum, tb);
+          container.appendChild(det);
+        } else if (step.type === "tools" && Array.isArray(step.items) && step.items.length) {
+          step.items.forEach((t, tIdx) => {
+            container.appendChild(buildSingleToolItem(t, `${prefix}-t-${step.id || sIdx}-${t.id || tIdx}`));
+          });
+        } else if (step.type === "text" && step.text && step.text.trim()) {
+          const note = document.createElement("div");
+          note.className = "progress-note md";
+          note.innerHTML = renderMarkdown(step.text);
+          container.appendChild(note);
+        }
+      });
+    }
+
+    function renderTurnTimeline(block, timeline, prefix, { isLive, elapsedMs, startedAt }) {
+      // Antigravity 2-layer layout:
+      // - While running: single top-level "Working for Xs · N tools ∨" (expanded by default) with flat chronological steps inside.
+      // - When finished: single top-level "Worked for Xs · N tools ▶" (collapsed by default) containing all thinking, tools, and progress notes, followed by the final Markdown response below.
+      let workSteps = timeline;
+      let finalTextStep = null;
+
+      if (!isLive) {
+        const last = timeline[timeline.length - 1];
+        if (last && last.type === "text" && last.text && last.text.trim()) {
+          finalTextStep = last;
+          workSteps = timeline.slice(0, -1);
+        }
+      }
+
+      if (workSteps.length > 0) {
+        const workedId = `${prefix}-worked`;
+        const det = document.createElement("details");
+        det.className = "agy-worked";
+        if (isLive) {
+          det.open = !closedDisclosures.has(workedId);
+        } else {
+          det.open = openDisclosures.has(workedId);
+        }
+        det.addEventListener("toggle", () => {
+          if (det.open) {
+            openDisclosures.add(workedId);
+            closedDisclosures.delete(workedId);
+          } else {
+            openDisclosures.delete(workedId);
+            closedDisclosures.add(workedId);
+          }
+        });
+
+        const toolCount = countToolsInTimeline(workSteps);
+        const toolSuffix = toolCount ? ` · ${toolCount} tool${toolCount > 1 ? "s" : ""}` : "";
+        const sum = document.createElement("summary");
+        const lbl = document.createElement("span");
+        if (isLive && startedAt) {
+          lbl.dataset.liveSince = String(startedAt);
+          lbl.dataset.liveFmt = "worked";
+          lbl.dataset.liveSuffix = toolSuffix;
+          fmtLiveTimerText(lbl, Date.now());
+        } else {
+          const dur = elapsedMs || estimateWorkDurationMs(workSteps);
+          const durText = dur ? ` for ${fmtDuration(dur)}` : "";
+          lbl.textContent = `Worked${durText}${toolSuffix}`;
+        }
+        const ch = document.createElement("span");
+        ch.className = "chev";
+        ch.textContent = "▶";
+        sum.append(lbl, ch);
+
+        const inner = document.createElement("div");
+        inner.className = "worked-inner";
+        appendFlatWorkSteps(inner, workSteps, prefix);
+        det.append(sum, inner);
+        block.appendChild(det);
+      }
+
+      if (finalTextStep) {
+        const md = document.createElement("div");
+        md.className = "md";
+        md.innerHTML = renderMarkdown(finalTextStep.text);
+        block.appendChild(md);
+      }
+    }
+
+    function renderMonitor() {
+      const sel = document.getElementById("sessionSelect");
+      const strip = document.getElementById("statusStrip");
+
+      const prevVal = selectedSessionKey;
+      sel.innerHTML = "";
+      const currentConvSessions = HOST_CONV_ID ? cachedSessions.filter(belongsToHostConv) : [];
+      const otherSessions = HOST_CONV_ID ? cachedSessions.filter((s) => !belongsToHostConv(s)) : cachedSessions;
+
+      if (HOST_CONV_ID) {
+        const curOpt = document.createElement("option");
+        curOpt.value = "__current__";
+        curOpt.textContent = currentConvSessions.length
+          ? `当前主对话 (${currentConvSessions.length} 个 Pi 会话)`
+          : "当前主对话（暂无 Pi 会话）";
+        sel.appendChild(curOpt);
+      }
+
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "__auto__";
+      autoOpt.textContent = cachedSessions.length
+        ? `全部会话 · 最新 (${cachedSessions.length})`
+        : "暂无活跃或历史会话";
+      sel.appendChild(autoOpt);
+
+      if (currentConvSessions.length) {
+        const og = document.createElement("optgroup");
+        og.label = "当前主对话";
+        for (const s of currentConvSessions) {
+          const opt = document.createElement("option");
+          opt.value = s.session;
+          opt.textContent = `[${stateText(s.state)}] ${s.session} · ${s.model || ""}`;
+          og.appendChild(opt);
+        }
+        sel.appendChild(og);
+      }
+
+      if (otherSessions.length) {
+        const og = document.createElement("optgroup");
+        og.label = HOST_CONV_ID ? "其他主对话" : "会话列表";
+        for (const s of otherSessions) {
+          const opt = document.createElement("option");
+          opt.value = s.session;
+          opt.textContent = `[${stateText(s.state)}] ${s.session} · ${s.model || ""}`;
+          og.appendChild(opt);
+        }
+        sel.appendChild(og);
+      }
+
+      const defaultChoice = HOST_CONV_ID ? "__current__" : "__auto__";
+      sel.value = [...sel.options].some((o) => o.value === prevVal) ? prevVal : defaultChoice;
+
+      const current =
+        sel.value === "__current__"
+          ? currentConvSessions[0] || null
+          : sel.value === "__auto__"
+            ? cachedSessions[0] || null
+            : cachedSessions.find((s) => s.session === sel.value) || null;
+
+      if (!current) {
+        strip.classList.remove("show");
+        scrollArea.innerHTML = `
+          <div class="empty">
+            <strong>等待 /pi 任务</strong>
+            在左侧对话里输入 <code>/pi 帮我审查代码</code> 或委派任务给 Pi，这里会以 Antigravity 风格实时展示思考过程、工具动作和 Markdown 对话内容。
+          </div>`;
+        return;
+      }
+
+      strip.classList.add("show");
+      document.getElementById("stateDot").className = `dot ${current.state || ""}`;
+      document.getElementById("stateLabel").textContent = stateText(current.state);
+      document.getElementById("modelTag").textContent = current.model || "-";
+      document.getElementById("thinkingTag").textContent = `thinking: ${current.thinking || "-"}`;
+      document.getElementById("accessTag").textContent = current.access || "-";
+      document.getElementById("metaStats").textContent =
+        `${current.turnCount || 0} 轮 · ${current.toolCallCount || 0} 工具`;
+
+      const prevScrollTop = scrollArea.scrollTop;
+      scrollArea.innerHTML = "";
+
+      const msgs = Array.isArray(current.messages) ? current.messages : [];
+      msgs.forEach((m, idx) => {
+        if (m.role === "user") {
+          const card = document.createElement("div");
+          card.className = "turn-user";
+          const meta = document.createElement("div");
+          meta.className = "turn-meta";
+          meta.innerHTML = `<strong>Antigravity → Pi</strong><span>${fmtTime(m.ts)}</span>`;
+          const md = document.createElement("div");
+          md.className = "md";
+          md.innerHTML = renderMarkdown(m.text || "");
+          card.append(meta, md);
+          scrollArea.appendChild(card);
+        } else {
+          const block = document.createElement("div");
+          block.className = "turn-assistant";
+
+          const meta = document.createElement("div");
+          meta.className = "turn-meta";
+          const dur = m.elapsedMs ? ` · ${fmtDuration(m.elapsedMs)}` : "";
+          meta.innerHTML = `<strong>Pi · ${escHtml(m.model || current.model || "")}</strong><span>${fmtTime(m.ts)}${dur}</span>`;
+          block.appendChild(meta);
+
+          if (Array.isArray(m.timeline) && m.timeline.length) {
+            renderTurnTimeline(block, m.timeline, `${current.session}-m${idx}`, {
+              isLive: false,
+              elapsedMs: m.elapsedMs,
+            });
+          } else {
+            // Backward compatibility for older stored messages
+            if (m.thinkingText || m.thinkingMs) {
+              const tb = document.createElement("div");
+              tb.className = "think-body md";
+              tb.innerHTML = renderMarkdown(m.thinkingText || "(思考已完成)");
+              const sec = m.thinkingMs ? ` for ${Math.max(1, Math.round(m.thinkingMs / 1000))}s` : "";
+              block.appendChild(
+                createDisclosure(
+                  `think-${current.session}-${idx}`,
+                  `<span class="sparkle">✦</span><span>Thought${sec}</span><span class="chev">▶</span>`,
+                  tb,
+                  false
+                )
+              );
+            }
+            if (Array.isArray(m.tools) && m.tools.length) {
+              block.appendChild(buildToolTimeline(m.tools, `tools-${current.session}-${idx}`, false));
+            }
+            const md = document.createElement("div");
+            md.className = "md";
+            md.innerHTML = renderMarkdown(m.text || "");
+            block.appendChild(md);
+          }
+          scrollArea.appendChild(block);
+        }
+      });
+
+      // Live in-flight turn (chronological timeline)
+      if (current.state === "working") {
+        const block = document.createElement("div");
+        block.className = "turn-assistant";
+
+        const meta = document.createElement("div");
+        meta.className = "turn-meta";
+        const who = document.createElement("strong");
+        who.textContent = `Pi · ${current.model || ""}`;
+        const liveSpan = document.createElement("span");
+        liveSpan.style.color = "var(--pi-ok)";
+        if (current.turnStartedAt) {
+          liveSpan.dataset.liveSince = String(current.turnStartedAt);
+          liveSpan.dataset.liveFmt = "turn";
+          fmtLiveTimerText(liveSpan, Date.now());
+        } else {
+          liveSpan.textContent = "实时输出中...";
+        }
+        meta.append(who, liveSpan);
+        block.appendChild(meta);
+
+        if (Array.isArray(current.liveTimeline) && current.liveTimeline.length) {
+          renderTurnTimeline(block, current.liveTimeline, `${current.session}-live`, {
+            isLive: true,
+            startedAt: current.turnStartedAt,
+          });
+        } else if (current.streamingThinking || current.streamingText || (current.activeTools && current.activeTools.length)) {
+          if (current.streamingThinking || current.streamingThinkingMs) {
+            const tb = document.createElement("div");
+            tb.className = "think-body md";
+            tb.innerHTML = renderMarkdown(current.streamingThinking || "Thinking...");
+            const sec = current.streamingThinkingMs ? ` ${Math.max(1, Math.round(current.streamingThinkingMs / 1000))}s` : "";
+            block.appendChild(
+              createDisclosure(
+                `think-live-${current.session}`,
+                `<span class="sparkle">✦</span><span>Thinking${sec}...</span><span class="chev">▶</span>`,
+                tb,
+                false
+              )
+            );
+          }
+          if (Array.isArray(current.activeTools) && current.activeTools.length) {
+            block.appendChild(buildToolTimeline(current.activeTools, `tools-live-${current.session}`, true));
+          }
+          if (current.streamingText) {
+            const md = document.createElement("div");
+            md.className = "md";
+            md.innerHTML = renderMarkdown(current.streamingText);
+            block.appendChild(md);
+          }
+        } else {
+          const p = document.createElement("div");
+          p.className = "md";
+          p.innerHTML = `<p style="color:var(--pi-muted);">正在思考或执行工具...</p>`;
+          block.appendChild(p);
+        }
+        scrollArea.appendChild(block);
+      }
+
+      if (autoFollow) {
+        maybeScrollToBottom();
+      } else {
+        scrollArea.scrollTop = prevScrollTop;
+      }
+    }
+
+    document.getElementById("sessionSelect").onchange = (e) => {
+      selectedSessionKey = e.target.value;
+      autoFollow = true;
+      renderMonitor();
+    };
+
+    document.getElementById("clearHistoryBtn").onclick = async () => {
+      await fetch("/api/state/clear", { method: "POST" });
+      lastStateStamp = -1;
+      await pollState();
+    };
+
+    async function pollState() {
+      try {
+        const data = await fetch("/api/state").then((r) => r.json());
+        if (data.updatedAt !== lastStateStamp) {
+          lastStateStamp = data.updatedAt;
+          cachedSessions = data.sessions || [];
+          renderMonitor();
+        }
+      } catch {}
+    }
+
+    // Settings logic
+    function showStatus(msg, type = "ok") {
+      const box = document.getElementById("statusBox");
+      box.textContent = msg;
+      box.className = `status-box show ${type}`;
+    }
+
+    function renderThinking() {
+      const seg = document.getElementById("thinkingSeg");
+      seg.innerHTML = "";
+      for (const lvl of THINKING_LEVELS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = lvl;
+        if (lvl === selectedThinking) btn.className = "active";
+        btn.onclick = () => { selectedThinking = lvl; renderThinking(); };
+        seg.appendChild(btn);
+      }
+    }
+
+    function collectForm() {
+      return {
+        proxyEnabled: document.getElementById("proxyEnabled").checked,
+        proxyUrl: document.getElementById("proxyUrl").value.trim(),
+        noProxy: document.getElementById("noProxy").value.trim(),
+        defaultModel: document.getElementById("defaultModel").value.trim(),
+        defaultThinking: selectedThinking,
+        defaultAccess: document.getElementById("defaultAccess").value,
+        noExtensions: document.getElementById("noExtensions").checked,
+      };
+    }
+
+    function applySettings(s) {
+      document.getElementById("proxyEnabled").checked = Boolean(s.proxyEnabled);
+      document.getElementById("proxyUrl").value = s.proxyUrl || "";
+      document.getElementById("noProxy").value = s.noProxy || "localhost,127.0.0.1,::1";
+      document.getElementById("defaultModel").value = s.defaultModel || "openai-codex/gpt-6.2-sol";
+      selectedThinking = s.defaultThinking || "high";
+      document.getElementById("defaultAccess").value = s.defaultAccess || "read-only";
+      document.getElementById("noExtensions").checked = s.noExtensions !== false;
+      renderThinking();
+    }
+
+    async function loadSettingsAndModels() {
+      const [settingsRes, modelsRes] = await Promise.all([
+        fetch("/api/settings").then((r) => r.json()),
+        fetch("/api/models").then((r) => r.json()).catch(() => ({ models: [] })),
+      ]);
+      applySettings(settingsRes.settings || {});
+      document.getElementById("footerMeta").textContent =
+        `配置文件: ${settingsRes.settingsPath || ""}\nPi 入口: ${settingsRes.piCommand || ""}`;
+
+      const models = modelsRes.models || [];
+      document.getElementById("modelCount").textContent = `${models.length} 个可用模型`;
+      const sel = document.getElementById("modelSelect");
+      sel.innerHTML = "";
+      const groups = new Map();
+      for (const m of models) {
+        if (!groups.has(m.provider)) groups.set(m.provider, []);
+        groups.get(m.provider).push(m);
+      }
+      for (const [provider, list] of groups.entries()) {
+        const og = document.createElement("optgroup");
+        og.label = provider;
+        for (const m of list) {
+          const opt = document.createElement("option");
+          opt.value = m.fullId;
+          opt.textContent = `${m.model} (${m.context || "?"} ctx)`;
+          og.appendChild(opt);
+        }
+        sel.appendChild(og);
+      }
+      const cur = document.getElementById("defaultModel").value;
+      if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+      sel.onchange = () => { document.getElementById("defaultModel").value = sel.value; };
+    }
+
+    document.getElementById("saveBtn").onclick = async () => {
+      const btn = document.getElementById("saveBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(collectForm()),
+        }).then((r) => r.json());
+        if (!res.ok) throw new Error(res.error || "保存失败");
+        applySettings(res.settings);
+        showStatus("配置已保存！新会话将立即生效。", "ok");
+      } catch (err) {
+        showStatus(`保存失败: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    document.getElementById("testBtn").onclick = async () => {
+      const btn = document.getElementById("testBtn");
+      btn.disabled = true;
+      showStatus("正在通过当前表单配置测试 Pi RPC 连通性...", "ok");
+      try {
+        const res = await fetch("/api/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(collectForm()),
+        }).then((r) => r.json());
+        if (res.ok) {
+          showStatus(
+            `连通成功 (${res.elapsedMs}ms)\n模型: ${res.model} (thinking=${res.thinking})\n代理: ${res.proxy}\n回复: ${res.reply}`,
+            "ok"
+          );
+        } else {
+          showStatus(
+            `连通失败 (${res.elapsedMs || 0}ms)\n模型: ${res.model || "-"}\n代理: ${res.proxy || "-"}\n错误: ${res.error}`,
+            "err"
+          );
+        }
+      } catch (err) {
+        showStatus(`测试请求异常: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    loadSettingsAndModels().catch((err) => showStatus(`初始化失败: ${err.message}`, "err"));
+    pollState();
+    setInterval(pollState, 1000);
+    setInterval(tickLiveTimers, 1000);
+  </script>
+</body>
+</html>

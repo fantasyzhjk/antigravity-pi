@@ -1,0 +1,18 @@
+{
+  "display_name": "Pi 控制台",
+  "description": "常驻托管 Pi RPC 热进程池，提供实时对话时间线、代理/模型配置页与一键连通测试。",
+  "command": "node",
+  "args": ["server.mjs"],
+  "restart_policy": "always",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Pi 控制台",
+    "views": [
+      {
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "path": "/",
+        "title": "Pi 控制台"
+      }
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "antigravity-pi",
+  "displayName": "Antigravity × Pi 协同 (/pi)",
+  "version": "0.2.0",
+  "description": "零 MCP 架构：让 Gemini（Antigravity）聊需求、定方案、拉 diff 终审，Pi CLI（GPT/Grok/DeepSeek）通过原生后台任务执行编码与审查，配合右侧 Pi 控制台实时查看时间线与配置。",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "pi",
+    "gpt",
+    "dual-agent",
+    "rpc"
+  ],
+  "suggestedPrompts": [
+    "/pi",
+    "/pi 帮我审查当前 git diff 的潜在 bug 和边界问题",
+    "/pi 先一起定方案，拍板后交给 Pi 改代码并跑测试"
+  ]
+}

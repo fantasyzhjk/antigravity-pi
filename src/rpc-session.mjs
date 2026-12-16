@@ -1,0 +1,740 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { resolvePiCommand } from "./pi-launcher.mjs";
+import { buildPiEnv, loadSettings } from "./settings.mjs";
+import { getSessionDir, getSessionState, upsertSessionState } from "./state-store.mjs";
+
+const UUID_PREFIX_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:-|$)/i;
+
+const READ_ONLY_TOOLS = "read,grep,find,ls";
+const MAX_MESSAGES = 60;
+const MAX_TEXT_LEN = 24000;
+const MAX_THINKING_LEN = 6000;
+const MAX_TOOLS_PER_TURN = 80;
+const MAX_TOOL_OUTPUT_LEN = 4000;
+const MAX_TIMELINE_ITEMS = 80;
+
+function extractToolResultText(result) {
+  if (!result) return "";
+  if (typeof result === "string") return result.slice(0, MAX_TOOL_OUTPUT_LEN);
+  if (Array.isArray(result.content)) {
+    const joined = result.content
+      .filter((b) => b && b.type === "text" && typeof b.text === "string")
+      .map((b) => b.text)
+      .join("\n");
+    return joined.slice(0, MAX_TOOL_OUTPUT_LEN);
+  }
+  if (typeof result.text === "string") return result.text.slice(0, MAX_TOOL_OUTPUT_LEN);
+  try {
+    return JSON.stringify(result, null, 2).slice(0, MAX_TOOL_OUTPUT_LEN);
+  } catch {
+    return "";
+  }
+}
+
+function formatToolArgsFull(args) {
+  if (!args || typeof args !== "object") return "";
+  if (typeof args.command === "string" && args.command.trim()) return args.command.trim();
+  try {
+    return JSON.stringify(args, null, 2).slice(0, 1200);
+  } catch {
+    return "";
+  }
+}
+
+function summarizeToolArgs(toolName, args) {
+  if (!args || typeof args !== "object") return "";
+  const rawPath = args.path || args.file || args.filePath || args.target || args.dir || args.directory;
+  if (typeof rawPath === "string" && rawPath.trim()) {
+    const clean = rawPath.trim().replace(/\\/g, "/");
+    const parts = clean.split("/").filter(Boolean);
+    const shortPath = parts.length > 2 ? `${parts[parts.length - 2]}/${parts[parts.length - 1]}` : clean;
+    const rawStart = args.offset ?? args.startLine;
+    const startNum = rawStart !== null && rawStart !== undefined && rawStart !== "" ? Number(rawStart) : NaN;
+    if (Number.isFinite(startNum)) {
+      const rawLimit = args.limit;
+      const rawEnd = args.endLine;
+      const endNum =
+        rawLimit !== null && rawLimit !== undefined && rawLimit !== ""
+          ? startNum + Number(rawLimit) - 1
+          : rawEnd !== null && rawEnd !== undefined && rawEnd !== ""
+            ? Number(rawEnd)
+            : NaN;
+      return Number.isFinite(endNum) ? `${shortPath} #L${startNum}-${endNum}` : `${shortPath} #L${startNum}`;
+    }
+    return shortPath;
+  }
+  const pattern = args.pattern || args.query || args.glob || args.regex;
+  if (typeof pattern === "string" && pattern.trim()) {
+    const scope = typeof args.path === "string" && args.path ? ` in ${path.basename(args.path)}` : "";
+    return `${pattern.trim().slice(0, 60)}${scope}`;
+  }
+  if (typeof args.command === "string" && args.command.trim()) {
+    const cmd = args.command.trim().replace(/\s+/g, " ");
+    return cmd.length > 72 ? `${cmd.slice(0, 72)}...` : cmd;
+  }
+  for (const val of Object.values(args)) {
+    if (typeof val === "string" && val.trim()) {
+      const s = val.trim().replace(/\s+/g, " ");
+      return s.length > 60 ? `${s.slice(0, 60)}...` : s;
+    }
+  }
+  return "";
+}
+
+/**
+ * Long-lived `pi --mode rpc` subprocess with strict LF JSONL framing
+ * and live state/transcript/thinking/tool sync for the Pi Console sidecar UI.
+ */
+export class PiRpcSession {
+  constructor(options) {
+    const settings = options.settings || loadSettings();
+    this.settings = settings;
+    this.sessionKey = options.sessionKey || "default";
+    this.cwd = options.cwd;
+    this.model = options.model || settings.defaultModel;
+    this.thinking = options.thinking || settings.defaultThinking;
+    this.access = options.access || settings.defaultAccess; // read-only | workspace-write | no-tools
+    this.noExtensions =
+      options.noExtensions !== undefined
+        ? Boolean(options.noExtensions)
+        : settings.noExtensions !== false;
+    this.publishState = options.publishState !== false;
+    this.persistSession = options.persistSession !== false;
+    const convMatch = String(this.sessionKey).match(UUID_PREFIX_RE);
+    this.conversationId = convMatch ? convMatch[1].toLowerCase() : null;
+
+    this.state = "starting"; // starting | idle | working | aborted | exited | error
+    this.startedAt = Date.now();
+    this.turnStartedAt = 0;
+    this.currentTask = "";
+    this.currentTool = null;
+    this.turnCount = 0;
+    this.toolCallCount = 0;
+    this.lastText = "";
+    this.streamingText = "";
+    this.streamingThinking = "";
+    this.thinkingStartedAt = 0;
+    this.thinkingDurationMs = 0;
+    this.lastError = null;
+    this.usage = null;
+    const prior = this.persistSession && this.publishState ? getSessionState(this.sessionKey) : null;
+    this.messages = Array.isArray(prior?.messages) ? prior.messages.slice(-MAX_MESSAGES) : [];
+    if (prior?.turnCount) this.turnCount = Number(prior.turnCount) || 0;
+    if (prior?.toolCallCount) this.toolCallCount = Number(prior.toolCallCount) || 0;
+    this._timeline = []; // ordered chronological steps: thinking | tools | text
+    this._activeThinkingItem = null;
+    this._activeTextItem = null;
+    this._timelineSeq = 0;
+
+    this._child = null;
+    this._reqSeq = 0;
+    this._pending = new Map();
+    this._settleWaiters = [];
+    this._stdoutBuf = Buffer.alloc(0);
+    this._closed = false;
+    this._syncTimer = null;
+  }
+
+  _syncNow() {
+    if (!this.publishState) return;
+    if (this._syncTimer) {
+      clearTimeout(this._syncTimer);
+      this._syncTimer = null;
+    }
+    upsertSessionState(this.getLiveSnapshot());
+  }
+
+  _syncThrottled() {
+    if (!this.publishState || this._syncTimer) return;
+    this._syncTimer = setTimeout(() => {
+      this._syncTimer = null;
+      upsertSessionState(this.getLiveSnapshot());
+    }, 250);
+    this._syncTimer.unref?.();
+  }
+
+  _pushMessage(msg) {
+    this.messages.push({
+      ...msg,
+      text: String(msg.text || "").slice(0, MAX_TEXT_LEN),
+    });
+    if (this.messages.length > MAX_MESSAGES) {
+      this.messages.splice(0, this.messages.length - MAX_MESSAGES);
+    }
+  }
+
+  async start() {
+    const { command, baseArgs } = resolvePiCommand(this.settings.piBin);
+    const args = [...baseArgs, "--mode", "rpc", "--name", `agy-pi:${this.sessionKey}`];
+
+    if (this.persistSession) {
+      const sessDir = getSessionDir();
+      fs.mkdirSync(sessDir, { recursive: true });
+      args.push("--session-dir", sessDir, "--session-id", this.sessionKey);
+    } else {
+      args.push("--no-session");
+    }
+
+    if (this.model) args.push("--model", this.model);
+    if (this.thinking) args.push("--thinking", this.thinking);
+    if (this.access === "no-tools") {
+      args.push("--no-tools");
+    } else if (this.access === "read-only") {
+      args.push("--tools", READ_ONLY_TOOLS);
+    }
+    if (this.noExtensions) args.push("--no-extensions");
+
+    this._child = spawn(command, args, {
+      cwd: this.cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: buildPiEnv(this.settings),
+    });
+
+    this._child.stdout.on("data", (chunk) => this._onStdoutData(chunk));
+    this._child.stderr.on("data", () => {});
+    this._child.on("error", (err) => {
+      this.state = "error";
+      this.lastError = err.message;
+      this._syncNow();
+      this._rejectAllPending(err);
+      this._notifySettleWaiters();
+    });
+    this._child.on("exit", (code, signal) => {
+      this._closed = true;
+      if (this.state !== "error") this.state = "exited";
+      this.currentTool = null;
+      this._syncNow();
+      this._rejectAllPending(
+        new Error(`Pi session "${this.sessionKey}" exited (code=${code}, signal=${signal})`)
+      );
+      this._notifySettleWaiters();
+    });
+
+    const stateRes = await this.sendCommand("get_state", {}, 20000);
+    this.state = stateRes?.isStreaming ? "working" : "idle";
+    if (stateRes?.model?.provider && stateRes?.model?.id) {
+      this.model = `${stateRes.model.provider}/${stateRes.model.id}`;
+    }
+    if (stateRes?.thinkingLevel) {
+      this.thinking = stateRes.thinkingLevel;
+    }
+    this._syncNow();
+    return stateRes;
+  }
+
+  _onStdoutData(chunk) {
+    this._stdoutBuf = Buffer.concat([this._stdoutBuf, chunk]);
+    while (true) {
+      const nlIndex = this._stdoutBuf.indexOf(0x0a); // LF only
+      if (nlIndex === -1) break;
+      let lineBuf = this._stdoutBuf.subarray(0, nlIndex);
+      this._stdoutBuf = this._stdoutBuf.subarray(nlIndex + 1);
+      if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
+        lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
+      }
+      const line = lineBuf.toString("utf8").trim();
+      if (!line) continue;
+      this._handleRecord(line);
+    }
+  }
+
+  _pushTimelineItem(item) {
+    this._timeline.push(item);
+    if (this._timeline.length > MAX_TIMELINE_ITEMS) {
+      this._timeline.shift();
+    }
+    return item;
+  }
+
+  _ensureActiveThinking() {
+    if (this._activeThinkingItem) return this._activeThinkingItem;
+    this._activeTextItem = null;
+    const item = this._pushTimelineItem({
+      type: "thinking",
+      id: `th-${++this._timelineSeq}`,
+      text: "",
+      startedAt: Date.now(),
+      durationMs: 0,
+      active: true,
+    });
+    this._activeThinkingItem = item;
+    return item;
+  }
+
+  _finishActiveThinking(finalContent) {
+    if (!this._activeThinkingItem) return;
+    const item = this._activeThinkingItem;
+    item.active = false;
+    item.durationMs = Date.now() - item.startedAt;
+    if (typeof finalContent === "string" && finalContent) {
+      item.text = finalContent.slice(-MAX_THINKING_LEN);
+    }
+    this._activeThinkingItem = null;
+  }
+
+  _ensureActiveText() {
+    if (this._activeTextItem) return this._activeTextItem;
+    this._finishActiveThinking();
+    const item = this._pushTimelineItem({
+      type: "text",
+      id: `tx-${++this._timelineSeq}`,
+      text: "",
+    });
+    this._activeTextItem = item;
+    return item;
+  }
+
+  _appendToolCall(toolObj) {
+    this._finishActiveThinking();
+    this._activeTextItem = null;
+    const last = this._timeline[this._timeline.length - 1];
+    if (last && last.type === "tools") {
+      last.items.push(toolObj);
+      if (last.items.length > MAX_TOOLS_PER_TURN) last.items.shift();
+      return;
+    }
+    this._pushTimelineItem({
+      type: "tools",
+      id: `tg-${++this._timelineSeq}`,
+      items: [toolObj],
+    });
+  }
+
+  _findToolCall(callId, name) {
+    for (let i = this._timeline.length - 1; i >= 0; i--) {
+      const step = this._timeline[i];
+      if (step.type !== "tools") continue;
+      if (callId) {
+        const byId = step.items.find((t) => t.id === callId);
+        if (byId) return byId;
+      }
+      for (let j = step.items.length - 1; j >= 0; j--) {
+        if (step.items[j].name === name && step.items[j].status === "running") {
+          return step.items[j];
+        }
+      }
+    }
+    return null;
+  }
+
+  _handleRecord(line) {
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      return;
+    }
+
+    if (record.type === "response") {
+      const id = record.id;
+      if (id && this._pending.has(id)) {
+        const entry = this._pending.get(id);
+        this._pending.delete(id);
+        clearTimeout(entry.timer);
+        if (record.success) entry.resolve(record.data ?? {});
+        else entry.reject(new Error(record.error || `RPC command "${record.command}" failed`));
+      }
+      return;
+    }
+
+    if (record.type === "extension_ui_request" && record.id) {
+      this._writeRaw({ type: "extension_ui_response", id: record.id, cancelled: true });
+      return;
+    }
+
+    switch (record.type) {
+      case "agent_start":
+        this.state = "working";
+        this.streamingText = "";
+        this.streamingThinking = "";
+        this.thinkingStartedAt = 0;
+        this.thinkingDurationMs = 0;
+        this.lastError = null;
+        this._timeline = [];
+        this._activeThinkingItem = null;
+        this._activeTextItem = null;
+        this._syncNow();
+        break;
+      case "turn_start":
+        this.turnCount += 1;
+        this._activeThinkingItem = null;
+        this._activeTextItem = null;
+        this._syncThrottled();
+        break;
+      case "message_update": {
+        if (record.usage) this.usage = record.usage;
+        const ev = record.assistantMessageEvent;
+        if (ev?.type === "text_start") {
+          this._ensureActiveText();
+          this._syncThrottled();
+        } else if (ev?.type === "text_delta" && typeof ev.delta === "string") {
+          const item = this._ensureActiveText();
+          item.text = (item.text + ev.delta).slice(-MAX_TEXT_LEN);
+          this.streamingText = item.text;
+          this._syncThrottled();
+        } else if (ev?.type === "text_end") {
+          const item = this._ensureActiveText();
+          if (typeof ev.content === "string" && ev.content) {
+            item.text = ev.content.slice(-MAX_TEXT_LEN);
+            this.streamingText = item.text;
+          }
+          this._activeTextItem = null;
+          this._syncThrottled();
+        } else if (ev?.type === "thinking_start") {
+          this._ensureActiveThinking();
+          this._syncThrottled();
+        } else if (ev?.type === "thinking_delta" && typeof ev.delta === "string") {
+          const item = this._ensureActiveThinking();
+          item.text = (item.text + ev.delta).slice(-MAX_THINKING_LEN);
+          this._syncThrottled();
+        } else if (ev?.type === "thinking_end") {
+          this._finishActiveThinking(ev.content);
+          this._syncThrottled();
+        }
+        break;
+      }
+      case "message_end": {
+        const msg = record.message;
+        if (msg?.role === "assistant") {
+          this._finishActiveThinking();
+          const text = extractAssistantText(msg);
+          if (text) {
+            this.lastText = text;
+            this.streamingText = text;
+            if (this._activeTextItem) {
+              this._activeTextItem.text = text.slice(-MAX_TEXT_LEN);
+              this._activeTextItem = null;
+            }
+          }
+          if (msg.errorMessage) this.lastError = msg.errorMessage;
+        }
+        break;
+      }
+      case "tool_execution_start": {
+        this.toolCallCount += 1;
+        const toolName = record.toolName || "tool";
+        const detail = summarizeToolArgs(toolName, record.args);
+        this.currentTool = detail ? `${toolName} ${detail}` : toolName;
+        this._appendToolCall({
+          id: record.toolCallId || `t-${this.toolCallCount}`,
+          name: toolName,
+          detail,
+          argsText: formatToolArgsFull(record.args),
+          output: "",
+          status: "running",
+          startedAt: Date.now(),
+        });
+        this._syncNow();
+        break;
+      }
+      case "tool_execution_update": {
+        const match = this._findToolCall(record.toolCallId, record.toolName || "tool");
+        if (match && record.partialResult) {
+          const text = extractToolResultText(record.partialResult);
+          if (text) {
+            match.output = text;
+            this._syncThrottled();
+          }
+        }
+        break;
+      }
+      case "tool_execution_end": {
+        const match = this._findToolCall(record.toolCallId, record.toolName || "tool");
+        if (match) {
+          match.status = record.isError ? "error" : "done";
+          match.durationMs = record.durationMs ?? Date.now() - match.startedAt;
+          const text = extractToolResultText(record.result);
+          if (text) match.output = text;
+        }
+        this.currentTool = null;
+        this._syncNow();
+        break;
+      }
+      case "agent_settled": {
+        this.currentTool = null;
+        this._finishActiveThinking();
+        this._activeTextItem = null;
+        this.state = record.aborted ? "aborted" : "idle";
+        const finalText = this.lastText || this.streamingText || "";
+        this.lastText = finalText;
+        const elapsedMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : 0;
+        const timelineCopy = this._timeline.filter((s) =>
+          s.type === "tools" ? s.items.length > 0 : Boolean(s.text && s.text.trim())
+        );
+        if (finalText || this.lastError || timelineCopy.length > 0) {
+          this._pushMessage({
+            role: "assistant",
+            text: this.lastError ? `[Error] ${this.lastError}\n${finalText}`.trim() : finalText,
+            timeline: timelineCopy,
+            model: this.model,
+            thinking: this.thinking,
+            elapsedMs,
+            aborted: Boolean(record.aborted),
+            ts: Date.now(),
+          });
+        }
+        this.streamingText = "";
+        this._timeline = [];
+        this._syncNow();
+        this._notifySettleWaiters();
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  _writeRaw(obj) {
+    if (!this._child || this._closed || !this._child.stdin.writable) {
+      throw new Error(`Pi session "${this.sessionKey}" stdin is not writable`);
+    }
+    this._child.stdin.write(`${JSON.stringify(obj)}\n`, "utf8");
+  }
+
+  sendCommand(type, payload = {}, timeoutMs = 30000) {
+    if (this._closed || !this._child) {
+      return Promise.reject(new Error(`Pi session "${this.sessionKey}" is not running`));
+    }
+    const id = `req-${++this._reqSeq}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._pending.delete(id);
+        reject(new Error(`RPC command "${type}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this._pending.set(id, { resolve, reject, timer });
+      try {
+        this._writeRaw({ id, type, ...payload });
+      } catch (err) {
+        clearTimeout(timer);
+        this._pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  async send(message, delivery = "auto") {
+    const isWorking = this.state === "working";
+    this.currentTask = String(message || "").trim().slice(0, 200);
+    this.turnStartedAt = Date.now();
+    this._pushMessage({
+      role: "user",
+      text: message,
+      delivery: isWorking && delivery === "auto" ? "steer" : delivery,
+      ts: Date.now(),
+    });
+
+    if (delivery === "steer" || (delivery === "auto" && isWorking)) {
+      this._syncNow();
+      return this.sendCommand("steer", { message });
+    }
+    if (delivery === "follow_up") {
+      this._syncNow();
+      return this.sendCommand("follow_up", { message });
+    }
+    this.state = "working";
+    this.streamingText = "";
+    this.lastText = "";
+    this.lastError = null;
+    this._timeline = [];
+    this._activeThinkingItem = null;
+    this._activeTextItem = null;
+    this._syncNow();
+    try {
+      const data = await this.sendCommand("prompt", { message });
+      if (data?.disposition === "handled") {
+        this.state = "idle";
+        this._syncNow();
+        this._notifySettleWaiters();
+      }
+      return data;
+    } catch (err) {
+      this.state = "idle";
+      this.lastError = err.message;
+      this._syncNow();
+      this._notifySettleWaiters();
+      throw err;
+    }
+  }
+
+  async abort() {
+    await this.sendCommand("clear_queue", {}).catch(() => {});
+    const res = await this.sendCommand("abort", {}, 20000);
+    if (this.state === "working") {
+      this.state = "aborted";
+      this.currentTool = null;
+      this._syncNow();
+      this._notifySettleWaiters();
+    }
+    return res;
+  }
+
+  async setModel(modelSpec) {
+    const slash = modelSpec.indexOf("/");
+    if (slash === -1) {
+      throw new Error(`Model must be in "provider/modelId" format, got: ${modelSpec}`);
+    }
+    const provider = modelSpec.slice(0, slash);
+    const modelId = modelSpec.slice(slash + 1);
+    const data = await this.sendCommand("set_model", { provider, modelId });
+    this.model = `${provider}/${modelId}`;
+    this._syncNow();
+    return data;
+  }
+
+  async setThinking(level) {
+    const data = await this.sendCommand("set_thinking_level", { level });
+    this.thinking = level;
+    this._syncNow();
+    return data;
+  }
+
+  waitForSettled(timeoutSec = 120) {
+    if (this.state !== "working" && this.state !== "starting") {
+      return Promise.resolve({
+        settled: true,
+        state: this.state,
+        text: this.lastText,
+        error: this.lastError,
+      });
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this._settleWaiters = this._settleWaiters.filter((w) => w !== waiter);
+        resolve({
+          settled: false,
+          state: this.state,
+          text: this.streamingText || this.lastText,
+          error: this.lastError,
+        });
+      }, Math.max(1, timeoutSec) * 1000);
+
+      const waiter = () => {
+        clearTimeout(timer);
+        resolve({
+          settled: true,
+          state: this.state,
+          text: this.lastText || this.streamingText,
+          error: this.lastError,
+        });
+      };
+      this._settleWaiters.push(waiter);
+    });
+  }
+
+  async close() {
+    if (this._closed || !this._child) return;
+    const child = this._child;
+    const exitP = new Promise((r) => child.once("exit", r));
+    try { child.stdin.end(); } catch {}
+    await Promise.race([exitP, new Promise((r) => setTimeout(r, 2000))]);
+    if (!this._closed) {
+      try { child.kill("SIGTERM"); } catch {}
+      await Promise.race([exitP, new Promise((r) => setTimeout(r, 1200))]);
+    }
+    if (!this._closed) {
+      try { child.kill("SIGKILL"); } catch {}
+    }
+    this._syncNow();
+  }
+
+  _compactRecentSteps(limit = 10) {
+    const source =
+      this.state === "working" && this._timeline.length
+        ? this._timeline
+        : this.messages.length
+          ? (() => {
+              const lastAsst = [...this.messages].reverse().find((m) => m.role === "assistant");
+              return Array.isArray(lastAsst?.timeline) ? lastAsst.timeline : [];
+            })()
+          : [];
+
+    const flat = [];
+    for (const step of source) {
+      if (step.type === "thinking") {
+        const ms = step.active ? Date.now() - step.startedAt : step.durationMs;
+        const sec = ms ? `${Math.max(1, Math.round(ms / 1000))}s` : "";
+        const snippet = (step.text || "").replace(/\s+/g, " ").trim().slice(0, 80);
+        flat.push(`thought(${sec}): ${snippet || "..."}`);
+      } else if (step.type === "tools" && Array.isArray(step.items)) {
+        for (const t of step.items) {
+          const dur = t.status === "running" ? "running" : t.durationMs ? `${t.durationMs}ms` : "";
+          const err = t.status === "error" ? " [ERR]" : "";
+          const target = t.detail ? ` ${t.detail}` : "";
+          flat.push(`${t.name}${target}${dur ? ` (${dur})` : ""}${err}`);
+        }
+      } else if (step.type === "text" && step.text && step.text.trim()) {
+        const snippet = step.text.replace(/\s+/g, " ").trim().slice(0, 120);
+        flat.push(`text: ${snippet}`);
+      }
+    }
+    return flat.slice(-limit);
+  }
+
+  getSummary() {
+    const raw = this.state === "working" ? this.streamingText || this.lastText : this.lastText;
+    const outputPreview = raw.length > 220 ? `${raw.slice(0, 220)}...` : raw;
+    return {
+      session: this.sessionKey,
+      conversationId: this.conversationId,
+      state: this.state,
+      model: this.model,
+      thinking: this.thinking,
+      access: this.access,
+      cwd: this.cwd,
+      currentTask: this.currentTask,
+      currentTool: this.currentTool,
+      turnCount: this.turnCount,
+      toolCallCount: this.toolCallCount,
+      uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+      lastError: this.lastError,
+      recentSteps: this._compactRecentSteps(10),
+      outputPreview,
+    };
+  }
+
+  getLiveSnapshot() {
+    const liveTimeline =
+      this.state === "working"
+        ? this._timeline.map((step) =>
+            step.type === "thinking" && step.active
+              ? { ...step, durationMs: Date.now() - step.startedAt }
+              : step
+          )
+        : [];
+    return {
+      ...this.getSummary(),
+      startedAt: this.startedAt,
+      turnStartedAt: this.turnStartedAt,
+      usage: this.usage,
+      liveTimeline,
+      messages: this.messages,
+    };
+  }
+
+  _notifySettleWaiters() {
+    const waiters = this._settleWaiters.splice(0);
+    for (const fn of waiters) fn();
+  }
+
+  _rejectAllPending(err) {
+    for (const entry of this._pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this._pending.clear();
+  }
+}
+
+function extractAssistantText(message) {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content.trim();
+  if (!Array.isArray(message.content)) return "";
+  return message.content
+    .filter((b) => b && b.type === "text" && typeof b.text === "string")
+    .map((b) => b.text)
+    .join("\n")
+    .trim();
+}
