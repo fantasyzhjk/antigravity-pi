@@ -1,7 +1,7 @@
 {
   "name": "antigravity-pi",
   "displayName": "Antigravity × Pi 协同 (/pi)",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "让 Gemini（Antigravity）聊需求、定方案、拉 diff 终审，Pi CLI（GPT/Grok/DeepSeek）通过 Pi Console sidecar 执行编码与审查，配合右侧 Pi 控制台实时查看时间线与配置。",
   "license": "MIT",
   "keywords": [

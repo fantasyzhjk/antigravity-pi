@@ -1362,7 +1362,7 @@
       if (force) detailErrors.delete(key);
 
       const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const timer = setTimeout(() => ac?.abort(), 15000);
+      const timer = setTimeout(() => ac?.abort(), 30000);
       try {
         const resp = await fetch(`/api/session?key=${encodeURIComponent(key)}`, {
           signal: ac?.signal,
@@ -1378,7 +1378,7 @@
           });
         }
       } catch (err) {
-        const msg = err?.name === "AbortError" ? "请求超时 (15s)" : (err?.message || "网络异常");
+        const msg = err?.name === "AbortError" ? "请求超时 (30s)" : (err?.message || "网络异常");
         detailErrors.set(key, { updatedAt: targetTs, message: msg });
       } finally {
         clearTimeout(timer);

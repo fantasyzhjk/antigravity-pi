@@ -30,7 +30,8 @@ import {
 import { resolvePiCommand } from "../../src/pi-launcher.mjs";
 import {
   PiRpcSession,
-  loadSessionHistoryFromFile,
+  extractCompactStats,
+  mapAgentMessagesToUi,
 } from "../../src/rpc-session.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -275,21 +276,31 @@ async function loadSessionDetail(key) {
     return { ...meta, ...cached.session };
   }
 
-  const parsed = await loadSessionHistoryFromFile(sessionFile);
-  const mergedStats =
-    parsed.stats || meta.stats
-      ? {
-          ...(meta.stats || {}),
-          ...(parsed.stats || {}),
-        }
-      : null;
-  const loaded = {
-    messages: parsed.messages,
-    turnCount: parsed.turnCount || meta.turnCount || 0,
-    userTurns: parsed.userTurns || meta.userTurns || 0,
-    toolCallCount: parsed.toolCallCount || meta.toolCallCount || 0,
-    stats: mergedStats,
-  };
+  const loaded = await runWithUtility(async (util) => {
+    const sw = await util.sendCommand("switch_session", { sessionPath: sessionFile }, 20000);
+    if (sw?.cancelled) {
+      return {
+        messages: [],
+        stats: meta.stats || null,
+        turnCount: meta.turnCount || 0,
+        userTurns: meta.userTurns || 0,
+        toolCallCount: meta.toolCallCount || 0,
+      };
+    }
+    const [msgRes, statsRes] = await Promise.all([
+      util.sendCommand("get_messages", {}, 25000).catch(() => ({ messages: [] })),
+      util.sendCommand("get_session_stats", {}, 15000).catch(() => null),
+    ]);
+    const mapped = mapAgentMessagesToUi(msgRes?.messages);
+    const stats = extractCompactStats(statsRes) || meta.stats || null;
+    return {
+      messages: mapped.messages,
+      turnCount: mapped.turnCount || meta.turnCount || 0,
+      userTurns: mapped.messages.filter((m) => m.role === "user").length,
+      toolCallCount: mapped.toolCallCount || meta.toolCallCount || 0,
+      stats,
+    };
+  });
 
   if (sessionFile !== meta.sessionFile || JSON.stringify(loaded.stats) !== JSON.stringify(meta.stats || null)) {
     upsertSessionState(
