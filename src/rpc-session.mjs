@@ -3,7 +3,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { resolvePiCommand } from "./pi-launcher.mjs";
 import { buildPiEnv, loadSettings } from "./settings.mjs";
-import { getSessionDir, getSessionState, upsertSessionState } from "./state-store.mjs";
+import { getSessionDir, upsertSessionState } from "./state-store.mjs";
 
 const UUID_PREFIX_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:-|$)/i;
 
@@ -84,6 +84,135 @@ function summarizeToolArgs(toolName, args) {
 }
 
 /**
+ * Convert Pi RPC `get_messages` (`AgentMessage[]`) into UI turn timeline items.
+ */
+export function mapAgentMessagesToUi(agentMessages) {
+  if (!Array.isArray(agentMessages) || !agentMessages.length) {
+    return { messages: [], turnCount: 0, toolCallCount: 0, lastText: "" };
+  }
+  const resultsById = new Map();
+  for (const m of agentMessages) {
+    if (m?.role === "toolResult" && m.toolCallId) {
+      resultsById.set(m.toolCallId, {
+        output: extractToolResultText(m),
+        isError: Boolean(m.isError),
+        durationMs: Number(m.durationMs || 0) || undefined,
+      });
+    }
+  }
+
+  const messages = [];
+  let seq = 0;
+  let turnCount = 0;
+  let toolCallCount = 0;
+  let lastText = "";
+  let curAsst = null;
+
+  const flushAsst = () => {
+    if (!curAsst) return;
+    if (curAsst.text || curAsst.timeline.length) {
+      messages.push({
+        role: "assistant",
+        text: curAsst.text.slice(0, MAX_TEXT_LEN),
+        timeline: curAsst.timeline.slice(-MAX_TIMELINE_ITEMS),
+        model: curAsst.model,
+        thinking: curAsst.thinking,
+        elapsedMs: curAsst.elapsedMs || undefined,
+        ts: curAsst.ts || undefined,
+      });
+    }
+    curAsst = null;
+  };
+
+  for (const m of agentMessages) {
+    if (!m || !m.role) continue;
+    if (m.role === "user") {
+      flushAsst();
+      const text = extractAssistantText(m);
+      if (text) {
+        messages.push({ role: "user", text: text.slice(0, MAX_TEXT_LEN), ts: m.timestamp });
+      }
+    } else if (m.role === "assistant") {
+      turnCount += 1;
+      if (!curAsst) {
+        curAsst = { text: "", timeline: [], model: "", thinking: "", elapsedMs: 0, ts: 0 };
+      }
+      if (m.provider && m.model) curAsst.model = `${m.provider}/${m.model}`;
+      if (m.thinkingLevel) curAsst.thinking = m.thinkingLevel;
+      if (m.durationMs) curAsst.elapsedMs += Number(m.durationMs) || 0;
+      if (m.timestamp) curAsst.ts = m.timestamp;
+
+      const blocks = Array.isArray(m.content)
+        ? m.content
+        : typeof m.content === "string"
+          ? [{ type: "text", text: m.content }]
+          : [];
+      for (const b of blocks) {
+        if (!b || !b.type) continue;
+        if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking.trim()) {
+          curAsst.timeline.push({
+            type: "thinking",
+            id: `rth-${++seq}`,
+            text: b.thinking.slice(-MAX_THINKING_LEN),
+            durationMs: 0,
+            active: false,
+          });
+        } else if (b.type === "toolCall") {
+          toolCallCount += 1;
+          const tr = b.id ? resultsById.get(b.id) : null;
+          const toolObj = {
+            id: b.id || `rt-${++seq}`,
+            name: b.name || "tool",
+            detail: summarizeToolArgs(b.name || "tool", b.arguments),
+            argsText: formatToolArgsFull(b.arguments),
+            output: tr?.output || "",
+            status: tr?.isError ? "error" : "done",
+            durationMs: tr?.durationMs,
+          };
+          const prev = curAsst.timeline[curAsst.timeline.length - 1];
+          if (prev && prev.type === "tools") prev.items.push(toolObj);
+          else curAsst.timeline.push({ type: "tools", id: `rtg-${++seq}`, items: [toolObj] });
+        } else if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+          curAsst.timeline.push({ type: "text", id: `rtx-${++seq}`, text: b.text.slice(-MAX_TEXT_LEN) });
+          curAsst.text = b.text.trim();
+          lastText = curAsst.text;
+        }
+      }
+      if (m.errorMessage) {
+        curAsst.text = `[Error] ${m.errorMessage}\n${curAsst.text}`.trim();
+      }
+    }
+  }
+  flushAsst();
+  return { messages: messages.slice(-MAX_MESSAGES), turnCount, toolCallCount, lastText };
+}
+
+export function extractCompactStats(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const out = {};
+  if (raw.tokens && typeof raw.tokens === "object") {
+    out.tokens = {
+      input: Number(raw.tokens.input || 0),
+      output: Number(raw.tokens.output || 0),
+      cacheRead: Number(raw.tokens.cacheRead || 0),
+      total: Number(raw.tokens.total || 0),
+    };
+  }
+  if (typeof raw.cost === "number" && Number.isFinite(raw.cost)) out.cost = raw.cost;
+  if (raw.contextUsage && typeof raw.contextUsage === "object") {
+    out.contextUsage = {
+      tokens: Number(raw.contextUsage.tokens || 0),
+      contextWindow: Number(raw.contextUsage.contextWindow || 0),
+      percent:
+        typeof raw.contextUsage.percent === "number" && Number.isFinite(raw.contextUsage.percent)
+          ? raw.contextUsage.percent
+          : null,
+    };
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/**
  * Long-lived `pi --mode rpc` subprocess with strict LF JSONL framing
  * and live state/transcript/thinking/tool sync for the Pi Console sidecar UI.
  */
@@ -116,10 +245,9 @@ export class PiRpcSession {
     this.streamingText = "";
     this.lastError = null;
     this.usage = null;
-    const prior = this.persistSession && this.publishState ? getSessionState(this.sessionKey) : null;
-    this.messages = Array.isArray(prior?.messages) ? prior.messages.slice(-MAX_MESSAGES) : [];
-    if (prior?.turnCount) this.turnCount = Number(prior.turnCount) || 0;
-    if (prior?.toolCallCount) this.toolCallCount = Number(prior.toolCallCount) || 0;
+    this.sessionFile = options.sessionFile || null;
+    this.stats = null;
+    this.messages = [];
     this._timeline = []; // ordered chronological steps: thinking | tools | text
     this._activeThinkingItem = null;
     this._activeTextItem = null;
@@ -219,14 +347,48 @@ export class PiRpcSession {
 
     const stateRes = await this.sendCommand("get_state", {}, 20000);
     this.state = stateRes?.isStreaming ? "working" : "idle";
+    if (stateRes?.sessionFile) this.sessionFile = stateRes.sessionFile;
     if (stateRes?.model?.provider && stateRes?.model?.id) {
       this.model = `${stateRes.model.provider}/${stateRes.model.id}`;
     }
     if (stateRes?.thinkingLevel) {
       this.thinking = stateRes.thinkingLevel;
     }
+    if (this.persistSession && this.publishState && Number(stateRes?.messageCount || 0) > 0) {
+      await this._hydrateFromPi();
+    }
     this._syncNow(true);
     return stateRes;
+  }
+
+  async _hydrateFromPi() {
+    const [msgRes, statsRes] = await Promise.all([
+      this.sendCommand("get_messages", {}, 15000).catch(() => null),
+      this.sendCommand("get_session_stats", {}, 10000).catch(() => null),
+    ]);
+    if (msgRes?.messages) {
+      const mapped = mapAgentMessagesToUi(msgRes.messages);
+      this.messages = mapped.messages;
+      this.turnCount = mapped.turnCount;
+      this.toolCallCount = mapped.toolCallCount;
+      if (mapped.lastText) this.lastText = mapped.lastText;
+    }
+    if (statsRes) {
+      if (statsRes.sessionFile) this.sessionFile = statsRes.sessionFile;
+      this.stats = extractCompactStats(statsRes);
+    }
+  }
+
+  async _refreshStats() {
+    if (!this.publishState || this._closed) return;
+    const statsRes = await this.sendCommand("get_session_stats", {}, 10000).catch(() => null);
+    if (!statsRes || this._closed) return;
+    if (statsRes.sessionFile) this.sessionFile = statsRes.sessionFile;
+    const next = extractCompactStats(statsRes);
+    if (next) {
+      this.stats = next;
+      this._syncNow(true);
+    }
   }
 
   _onStdoutData(chunk) {
@@ -480,6 +642,7 @@ export class PiRpcSession {
         this.streamingText = "";
         this._timeline = [];
         this._syncNow(true);
+        void this._refreshStats();
         this._notifySettleWaiters();
         break;
       }
@@ -681,6 +844,7 @@ export class PiRpcSession {
     return {
       session: this.sessionKey,
       conversationId: this.conversationId,
+      sessionFile: this.sessionFile,
       state: this.state,
       model: this.model,
       thinking: this.thinking,
@@ -692,6 +856,7 @@ export class PiRpcSession {
       toolCallCount: this.toolCallCount,
       uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
       lastError: this.lastError,
+      stats: this.stats,
       recentSteps: this._compactRecentSteps(10),
       outputPreview,
     };

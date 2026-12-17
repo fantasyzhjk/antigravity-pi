@@ -512,6 +512,10 @@
       color: var(--pi-accent-fg);
       font-weight: 600;
     }
+    .seg button:disabled {
+      opacity: 0.3;
+      text-decoration: line-through;
+    }
 
     .actions { display: flex; gap: 8px; }
     button.primary, button.secondary {
@@ -657,6 +661,10 @@
 
   <script>
     let thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let defaultThinkingLevels = [...thinkingLevels];
+    const modelsById = new Map();
+    const detailCache = new Map(); // sessionKey -> { updatedAt, data }
+    const detailLoading = new Set();
     const HOST_CONV_ID = (new URLSearchParams(window.location.search).get("conversationId") || "").trim().toLowerCase();
     let selectedThinking = "high";
     let lastStateStamp = -1;
@@ -1140,6 +1148,38 @@
       }
     }
 
+    function formatMetaStats(s) {
+      const parts = [`${s.turnCount || 0} 轮`, `${s.toolCallCount || 0} 工具`];
+      const pct = s.stats?.contextUsage?.percent;
+      if (typeof pct === "number" && Number.isFinite(pct) && pct > 0) {
+        parts.push(`${pct < 10 ? pct.toFixed(1) : Math.round(pct)}% ctx`);
+      }
+      const cost = s.stats?.cost;
+      if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0.001) {
+        parts.push(`$${cost < 0.01 ? cost.toFixed(3) : cost.toFixed(2)}`);
+      }
+      return parts.join(" · ");
+    }
+
+    async function ensureSessionDetail(summary) {
+      const key = summary?.session;
+      const targetTs = summary?.updatedAt || 0;
+      if (!key || detailLoading.has(key)) return;
+      const cached = detailCache.get(key);
+      if (cached && cached.updatedAt === targetTs) return;
+      detailLoading.add(key);
+      try {
+        const res = await fetch(`/api/session?key=${encodeURIComponent(key)}`).then((r) => r.json());
+        if (res.ok && res.session) {
+          detailCache.set(key, { updatedAt: targetTs, data: res.session });
+          detailLoading.delete(key);
+          renderMonitor();
+          return;
+        }
+      } catch {}
+      detailLoading.delete(key);
+    }
+
     function renderMonitor() {
       const sel = document.getElementById("sessionSelect");
       const strip = document.getElementById("statusStrip");
@@ -1192,14 +1232,14 @@
       const defaultChoice = HOST_CONV_ID ? "__current__" : "__auto__";
       sel.value = [...sel.options].some((o) => o.value === prevVal) ? prevVal : defaultChoice;
 
-      const current =
+      const summary =
         sel.value === "__current__"
           ? currentConvSessions[0] || null
           : sel.value === "__auto__"
             ? cachedSessions[0] || null
             : cachedSessions.find((s) => s.session === sel.value) || null;
 
-      if (!current) {
+      if (!summary) {
         strip.classList.remove("show");
         scrollArea.innerHTML = `
           <div class="empty">
@@ -1209,17 +1249,35 @@
         return;
       }
 
+      const cachedEntry = detailCache.get(summary.session);
+      const current = cachedEntry
+        ? {
+            ...cachedEntry.data,
+            ...summary,
+            stats: summary.stats || cachedEntry.data.stats || null,
+            messages: cachedEntry.data.messages || [],
+            liveTimeline: cachedEntry.data.liveTimeline || [],
+          }
+        : summary;
+      if (!cachedEntry || cachedEntry.updatedAt !== (summary.updatedAt || 0)) {
+        void ensureSessionDetail(summary);
+      }
+
       strip.classList.add("show");
       document.getElementById("stateDot").className = `dot ${current.state || ""}`;
       document.getElementById("stateLabel").textContent = stateText(current.state);
       document.getElementById("modelTag").textContent = current.model || "-";
       document.getElementById("thinkingTag").textContent = `thinking: ${current.thinking || "-"}`;
       document.getElementById("accessTag").textContent = current.access || "-";
-      document.getElementById("metaStats").textContent =
-        `${current.turnCount || 0} 轮 · ${current.toolCallCount || 0} 工具`;
+      document.getElementById("metaStats").textContent = formatMetaStats(current);
 
       const prevScrollTop = scrollArea.scrollTop;
       scrollArea.innerHTML = "";
+
+      if (!cachedEntry && (summary.turnCount || 0) > 0) {
+        scrollArea.innerHTML = `<div class="empty"><strong>正在加载会话历史...</strong></div>`;
+        return;
+      }
 
       const msgs = Array.isArray(current.messages) ? current.messages : [];
       msgs.forEach((m, idx) => {
@@ -1309,6 +1367,7 @@
 
     document.getElementById("clearHistoryBtn").onclick = async () => {
       await fetch("/api/state/clear", { method: "POST" });
+      detailCache.clear();
       lastStateStamp = -1;
       await pollState();
     };
@@ -1380,13 +1439,23 @@
       box.className = `status-box show ${type}`;
     }
 
+    function getAllowedThinkingLevels() {
+      const modelId = (document.getElementById("defaultModel")?.value || "").trim();
+      const info = modelId ? modelsById.get(modelId) : null;
+      return info?.thinkingLevels?.length ? info.thinkingLevels : defaultThinkingLevels;
+    }
+
     function renderThinking() {
       const seg = document.getElementById("thinkingSeg");
+      const allowed = new Set(getAllowedThinkingLevels());
       seg.innerHTML = "";
       for (const lvl of thinkingLevels) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.textContent = lvl;
+        const supported = allowed.has(lvl);
+        btn.disabled = !supported;
+        if (!supported) btn.title = "当前所选模型不支持该思考强度";
         if (lvl === selectedThinking) btn.className = "active";
         btn.onclick = () => { selectedThinking = lvl; renderThinking(); };
         seg.appendChild(btn);
@@ -1424,6 +1493,14 @@
       if (Array.isArray(settingsRes.validThinking) && settingsRes.validThinking.length) {
         thinkingLevels = settingsRes.validThinking;
       }
+      defaultThinkingLevels =
+        Array.isArray(modelsRes.defaultThinkingLevels) && modelsRes.defaultThinkingLevels.length
+          ? modelsRes.defaultThinkingLevels
+          : [...thinkingLevels];
+      modelsById.clear();
+      for (const m of modelsRes.models || []) {
+        if (m.fullId) modelsById.set(m.fullId, m);
+      }
       applySettings(settingsRes.settings || {});
       document.getElementById("footerMeta").textContent =
         `配置文件: ${settingsRes.settingsPath || ""}\nPi 入口: ${settingsRes.piCommand || ""}`;
@@ -1454,7 +1531,11 @@
       }
       const cur = document.getElementById("defaultModel").value;
       if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
-      sel.onchange = () => { document.getElementById("defaultModel").value = sel.value; };
+      sel.onchange = () => {
+        document.getElementById("defaultModel").value = sel.value;
+        renderThinking();
+      };
+      document.getElementById("defaultModel").oninput = () => renderThinking();
     }
 
     document.getElementById("saveBtn").onclick = async () => {

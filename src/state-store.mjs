@@ -1,6 +1,5 @@
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -9,20 +8,15 @@ const DEFAULT_PERSIST_DELAY_MS = 300;
 const stateEvents = new EventEmitter();
 stateEvents.setMaxListeners(50);
 
+let stateCache = null;
+let stateCachePath = null;
+let persistTimer = null;
+let persistDirty = false;
+
 export function onStateChange(listener) {
   stateEvents.on("change", listener);
   return () => stateEvents.off("change", listener);
 }
-
-function notifyStateChange(updatedAt) {
-  stateEvents.emit("change", updatedAt);
-}
-
-let stateCache = null;
-let stateCachePath = null;
-let persistTimer = null;
-let persistInFlight = null;
-let persistDirty = false;
 
 export function resolveConfigPath(envVar, defaultName) {
   const override = process.env[envVar]?.trim();
@@ -42,13 +36,9 @@ export function getStatePath() {
   return resolveConfigPath("ANTIGRAVITY_PI_STATE_PATH", "antigravity-pi-state.json");
 }
 
-function makeTempPath(filePath) {
-  return `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-}
-
 export function atomicWriteFile(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = makeTempPath(filePath);
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   fs.writeFileSync(tmp, content, "utf8");
   try {
     fs.renameSync(tmp, filePath);
@@ -56,21 +46,6 @@ export function atomicWriteFile(filePath, content) {
     // Windows NTFS fallback when another reader momentarily holds the target file
     fs.copyFileSync(tmp, filePath);
     try { fs.rmSync(tmp, { force: true }); } catch {}
-  }
-}
-
-async function atomicWriteFileAsync(filePath, content) {
-  await fsp.mkdir(path.dirname(filePath), { recursive: true });
-  const tmp = makeTempPath(filePath);
-  await fsp.writeFile(tmp, content, "utf8");
-  try {
-    await fsp.rename(tmp, filePath);
-  } catch {
-    try {
-      await fsp.copyFile(tmp, filePath);
-    } finally {
-      await fsp.rm(tmp, { force: true }).catch(() => {});
-    }
   }
 }
 
@@ -83,8 +58,7 @@ export function readRuntimeInfo() {
   try {
     if (!fs.existsSync(filePath)) return null;
     const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    if (!data || !data.port) return null;
-    return data;
+    return data && data.port ? data : null;
   } catch {
     return null;
   }
@@ -102,57 +76,34 @@ export function removeRuntimeInfo(expectedPid) {
   } catch {}
 }
 
-function ensureStateLoaded() {
-  const filePath = getStatePath();
-  if (stateCache && stateCachePath === filePath) {
-    return stateCache;
-  }
-  let loaded = { updatedAt: 0, sessions: {} };
-  try {
-    if (fs.existsSync(filePath)) {
-      const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      const sessions = raw?.sessions && typeof raw.sessions === "object" ? raw.sessions : {};
-      // On fresh load, no child processes are alive yet; normalize stale active states.
-      for (const s of Object.values(sessions)) {
-        if (s && (s.state === "working" || s.state === "starting")) {
-          s.state = "exited";
-          s.currentTool = null;
-          s.liveTimeline = [];
-        }
-      }
-      loaded = { updatedAt: Number(raw?.updatedAt || 0), sessions };
-    }
-  } catch {
-    loaded = { updatedAt: 0, sessions: {} };
-  }
-  stateCache = loaded;
-  stateCachePath = filePath;
-  return stateCache;
-}
-
-function drainPersist() {
-  if (persistInFlight) return persistInFlight;
-  persistInFlight = (async () => {
-    while (persistDirty) {
-      persistDirty = false;
-      const targetPath = getStatePath();
-      const payload = JSON.stringify(ensureStateLoaded());
-      await atomicWriteFileAsync(targetPath, payload).catch(() => {});
-    }
-  })().finally(() => {
-    persistInFlight = null;
-    if (persistDirty) schedulePersist(50);
-  });
-  return persistInFlight;
+function toMetaEntry(snapshot, updatedAt) {
+  return {
+    session: snapshot.session,
+    conversationId: snapshot.conversationId || null,
+    sessionFile: snapshot.sessionFile || null,
+    state: snapshot.state || "exited",
+    model: snapshot.model || "",
+    thinking: snapshot.thinking || "",
+    access: snapshot.access || "",
+    cwd: snapshot.cwd || "",
+    currentTask: String(snapshot.currentTask || "").slice(0, 200),
+    currentTool: snapshot.currentTool || null,
+    turnCount: Number(snapshot.turnCount || 0),
+    toolCallCount: Number(snapshot.toolCallCount || 0),
+    startedAt: Number(snapshot.startedAt || 0),
+    turnStartedAt: Number(snapshot.turnStartedAt || 0),
+    lastError: snapshot.lastError || null,
+    stats: snapshot.stats || null,
+    recentSteps: Array.isArray(snapshot.recentSteps) ? snapshot.recentSteps.slice(-10) : [],
+    outputPreview: String(snapshot.outputPreview || "").slice(0, 240),
+    updatedAt,
+  };
 }
 
 function schedulePersist(delayMs = DEFAULT_PERSIST_DELAY_MS) {
   persistDirty = true;
   if (persistTimer) return;
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    void drainPersist();
-  }, delayMs);
+  persistTimer = setTimeout(flushStateSync, delayMs);
   persistTimer.unref?.();
 }
 
@@ -166,8 +117,42 @@ export function flushStateSync() {
   try {
     atomicWriteFile(stateCachePath || getStatePath(), JSON.stringify(stateCache));
   } catch {
-    // non-fatal shutdown flush
+    // non-fatal persist failure
   }
+}
+
+function ensureStateLoaded() {
+  const filePath = getStatePath();
+  if (stateCache && stateCachePath === filePath) return stateCache;
+
+  let updatedAt = 0;
+  const sessions = {};
+  let migrated = false;
+  try {
+    if (fs.existsSync(filePath)) {
+      const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      updatedAt = Number(raw?.updatedAt || 0);
+      const rawSessions = raw?.sessions && typeof raw.sessions === "object" ? raw.sessions : {};
+      for (const [k, s] of Object.entries(rawSessions)) {
+        if (!s || typeof s !== "object") continue;
+        if (Array.isArray(s.messages) || Array.isArray(s.liveTimeline)) migrated = true;
+        const normalized = toMetaEntry({ ...s, session: s.session || k }, Number(s.updatedAt || updatedAt));
+        // On fresh load, no child processes are alive yet; normalize stale active states.
+        if (normalized.state === "working" || normalized.state === "starting") {
+          normalized.state = "exited";
+          normalized.currentTool = null;
+          migrated = true;
+        }
+        sessions[k] = normalized;
+      }
+    }
+  } catch {
+    updatedAt = 0;
+  }
+  stateCache = { updatedAt, sessions };
+  stateCachePath = filePath;
+  if (migrated) schedulePersist(100);
+  return stateCache;
 }
 
 export function readState() {
@@ -178,10 +163,7 @@ export function upsertSessionState(snapshot, { persist = false } = {}) {
   if (!snapshot || !snapshot.session) return;
   const state = ensureStateLoaded();
   state.updatedAt = Date.now();
-  state.sessions[snapshot.session] = {
-    ...snapshot,
-    updatedAt: state.updatedAt,
-  };
+  state.sessions[snapshot.session] = toMetaEntry(snapshot, state.updatedAt);
 
   const keys = Object.keys(state.sessions);
   if (keys.length > MAX_SESSIONS) {
@@ -190,10 +172,8 @@ export function upsertSessionState(snapshot, { persist = false } = {}) {
       .slice(MAX_SESSIONS)
       .forEach((k) => delete state.sessions[k]);
   }
-  notifyStateChange(state.updatedAt);
-  if (persist) {
-    schedulePersist();
-  }
+  stateEvents.emit("change", state.updatedAt);
+  if (persist) schedulePersist();
 }
 
 export function getSessionState(sessionKey) {
@@ -201,24 +181,45 @@ export function getSessionState(sessionKey) {
   return ensureStateLoaded().sessions[sessionKey] || null;
 }
 
+export function findSessionFile(sessionKey) {
+  if (!sessionKey) return null;
+  try {
+    const dir = getSessionDir();
+    if (!fs.existsSync(dir)) return null;
+    const suffix = `_${sessionKey}.jsonl`;
+    const matches = fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isFile() && (d.name === `${sessionKey}.jsonl` || d.name.endsWith(suffix)))
+      .map((d) => path.join(dir, d.name))
+      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    return matches[0] || null;
+  } catch {
+    return null;
+  }
+}
+
 export function deleteSessionHistory(sessionKey) {
   if (!sessionKey) return;
+  const state = ensureStateLoaded();
+  const recordedFile = state.sessions[sessionKey]?.sessionFile;
+  if (recordedFile) {
+    try { fs.rmSync(recordedFile, { force: true }); } catch {}
+  }
   try {
     const dir = getSessionDir();
     if (fs.existsSync(dir)) {
       const suffix = `_${sessionKey}.jsonl`;
-      for (const f of fs.readdirSync(dir)) {
-        if (f === `${sessionKey}.jsonl` || f.endsWith(suffix)) {
-          fs.rmSync(path.join(dir, f), { force: true });
+      for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (d.isFile() && (d.name === `${sessionKey}.jsonl` || d.name.endsWith(suffix))) {
+          fs.rmSync(path.join(dir, d.name), { force: true });
         }
       }
     }
   } catch {}
-  const state = ensureStateLoaded();
   if (state.sessions[sessionKey]) {
     delete state.sessions[sessionKey];
     state.updatedAt = Date.now();
-    notifyStateChange(state.updatedAt);
+    stateEvents.emit("change", state.updatedAt);
     schedulePersist(50);
   }
 }
@@ -227,13 +228,11 @@ export function clearInactiveSessions() {
   const state = ensureStateLoaded();
   const kept = {};
   for (const [k, s] of Object.entries(state.sessions)) {
-    if (s && s.state === "working") {
-      kept[k] = s;
-    }
+    if (s && s.state === "working") kept[k] = s;
   }
   state.sessions = kept;
   state.updatedAt = Date.now();
-  notifyStateChange(state.updatedAt);
+  stateEvents.emit("change", state.updatedAt);
   schedulePersist(50);
   return state;
 }

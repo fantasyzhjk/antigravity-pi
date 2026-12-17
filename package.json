@@ -1,6 +1,6 @@
 {
   "name": "antigravity-pi",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-MCP Antigravity x Pi CLI (/pi) plugin with native background execution, persistent per-conversation memory, and live Pi Console UI.",
   "type": "module",
   "license": "MIT",

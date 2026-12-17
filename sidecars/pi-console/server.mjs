@@ -18,6 +18,8 @@ import {
   readState,
   onStateChange,
   getSessionState,
+  upsertSessionState,
+  findSessionFile,
   flushStateSync,
   clearInactiveSessions,
   deleteSessionHistory,
@@ -25,8 +27,12 @@ import {
   writeRuntimeInfo,
   removeRuntimeInfo,
 } from "../../src/state-store.mjs";
-import { listPiModels, resolvePiCommand } from "../../src/pi-launcher.mjs";
-import { PiRpcSession } from "../../src/rpc-session.mjs";
+import { resolvePiCommand } from "../../src/pi-launcher.mjs";
+import {
+  PiRpcSession,
+  extractCompactStats,
+  mapAgentMessagesToUi,
+} from "../../src/rpc-session.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HTML_PATH = path.join(__dirname, "index.html");
@@ -35,6 +41,8 @@ const PORT =
   parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || "", 10) || 8096;
 const IDLE_REAP_MS =
   parseInt(process.env.ANTIGRAVITY_PI_IDLE_REAP_MS || "", 10) || 15 * 60 * 1000;
+const UTILITY_IDLE_REAP_MS = 5 * 60 * 1000;
+const MAX_HISTORY_CACHE = 10;
 const RUN_TIMEOUT_SEC =
   parseInt(process.env.ANTIGRAVITY_PI_RUN_TIMEOUT_SEC || "", 10) || 3600;
 const SSE_COALESCE_MS = 100;
@@ -53,6 +61,10 @@ function samePath(a, b) {
 }
 
 const warmSessions = new Map(); // sessionKey -> { sess: PiRpcSession, lastUsedAt: number }
+const historyCache = new Map(); // sessionKey -> { updatedAt: number, session: object }
+let utilitySess = null;
+let utilityLastUsedAt = 0;
+let utilityQueue = Promise.resolve();
 const sseClients = new Set(); // Set<http.ServerResponse>
 let sseBroadcastTimer = null;
 let ssePendingUpdatedAt = 0;
@@ -148,7 +160,157 @@ function readJsonBody(req) {
   });
 }
 
-function getMergedSessions({ conv = "", live = false } = {}) {
+function formatTokenCount(n) {
+  const num = Number(n || 0);
+  if (!num) return "";
+  if (num >= 1_000_000) return `${+(num / 1_000_000).toFixed(1)}M`;
+  if (num >= 1_000) return `${Math.round(num / 1_000)}K`;
+  return String(num);
+}
+
+function computeSupportedThinking(model) {
+  if (model?.reasoning === false) return ["off"];
+  if (model?.thinkingLevelMap && typeof model.thinkingLevelMap === "object") {
+    const levels = VALID_THINKING.filter((lvl) => model.thinkingLevelMap[lvl] != null);
+    if (levels.length) return levels;
+  }
+  return [...VALID_THINKING];
+}
+
+async function closeUtilitySession() {
+  const s = utilitySess;
+  utilitySess = null;
+  if (s) await s.close().catch(() => {});
+}
+
+function runWithUtility(fn) {
+  const run = async () => {
+    if (!utilitySess || utilitySess.state === "exited" || utilitySess.state === "error") {
+      utilitySess = new PiRpcSession({
+        sessionKey: "console-utility",
+        cwd: os.homedir(),
+        model: "",
+        thinking: "",
+        access: "no-tools",
+        noExtensions: true,
+        publishState: false,
+        persistSession: false,
+        settings: loadSettings(),
+      });
+      await utilitySess.start();
+    }
+    utilityLastUsedAt = Date.now();
+    try {
+      return await fn(utilitySess);
+    } finally {
+      utilityLastUsedAt = Date.now();
+    }
+  };
+  const next = utilityQueue.then(run, run);
+  utilityQueue = next.catch(() => {});
+  return next;
+}
+
+function setHistoryCache(key, entry) {
+  historyCache.delete(key);
+  historyCache.set(key, entry);
+  while (historyCache.size > MAX_HISTORY_CACHE) {
+    const oldest = historyCache.keys().next().value;
+    historyCache.delete(oldest);
+  }
+}
+
+async function loadSessionDetail(key) {
+  if (!key) throw new HttpError(400, "key is required");
+  const warm = warmSessions.get(key);
+  if (warm) return warm.sess.getLiveSnapshot();
+
+  const meta = getSessionState(key);
+  if (!meta) throw new HttpError(404, `Session "${key}" not found.`);
+
+  const cached = historyCache.get(key);
+  if (cached && cached.updatedAt >= (meta.updatedAt || 0)) {
+    return { ...meta, ...cached.session };
+  }
+
+  const sessionFile =
+    meta.sessionFile && fs.existsSync(meta.sessionFile) ? meta.sessionFile : findSessionFile(key);
+  if (!sessionFile) {
+    return { ...meta, messages: [], liveTimeline: [] };
+  }
+
+  const loaded = await runWithUtility(async (util) => {
+    const sw = await util.sendCommand("switch_session", { sessionPath: sessionFile }, 15000);
+    if (sw?.cancelled) {
+      return { messages: [], stats: meta.stats || null, turnCount: meta.turnCount, toolCallCount: meta.toolCallCount };
+    }
+    const [msgRes, statsRes] = await Promise.all([
+      util.sendCommand("get_messages", {}, 15000).catch(() => ({ messages: [] })),
+      util.sendCommand("get_session_stats", {}, 10000).catch(() => null),
+    ]);
+    const mapped = mapAgentMessagesToUi(msgRes?.messages);
+    const stats = extractCompactStats(statsRes) || meta.stats || null;
+    return {
+      messages: mapped.messages,
+      turnCount: mapped.turnCount || meta.turnCount || 0,
+      toolCallCount: mapped.toolCallCount || meta.toolCallCount || 0,
+      stats,
+    };
+  });
+
+  if (sessionFile !== meta.sessionFile || JSON.stringify(loaded.stats) !== JSON.stringify(meta.stats || null)) {
+    upsertSessionState(
+      { ...meta, sessionFile, stats: loaded.stats, turnCount: loaded.turnCount, toolCallCount: loaded.toolCallCount },
+      { persist: true }
+    );
+  }
+  const latestMeta = getSessionState(key) || meta;
+  const detail = {
+    ...latestMeta,
+    sessionFile,
+    stats: loaded.stats,
+    turnCount: loaded.turnCount,
+    toolCallCount: loaded.toolCallCount,
+    messages: loaded.messages,
+    liveTimeline: [],
+  };
+  setHistoryCache(key, { updatedAt: latestMeta.updatedAt || 0, session: detail });
+  return detail;
+}
+
+async function fetchAvailableModels({ provider, filter } = {}) {
+  const { modelsRes, levelsRes } = await runWithUtility(async (util) => {
+    const [mRes, lRes] = await Promise.all([
+      util.sendCommand("get_available_models", {}, 15000),
+      util.sendCommand("get_available_thinking_levels", {}, 10000).catch(() => null),
+    ]);
+    return { modelsRes: mRes, levelsRes: lRes };
+  });
+  const raw = Array.isArray(modelsRes?.models) ? modelsRes.models : [];
+  const models = [];
+  for (const m of raw) {
+    if (!m?.provider || !m?.id) continue;
+    const fullId = `${m.provider}/${m.id}`;
+    if (provider && m.provider.toLowerCase() !== provider.toLowerCase()) continue;
+    if (filter && !fullId.toLowerCase().includes(filter.toLowerCase())) continue;
+    models.push({
+      provider: m.provider,
+      model: m.id,
+      name: m.name || m.id,
+      fullId,
+      context: formatTokenCount(m.contextWindow),
+      contextWindow: Number(m.contextWindow || 0),
+      maxOut: formatTokenCount(m.maxTokens),
+      reasoning: m.reasoning !== false,
+      thinkingLevels: computeSupportedThinking(m),
+    });
+  }
+  const defaultThinkingLevels =
+    Array.isArray(levelsRes?.levels) && levelsRes.levels.length ? levelsRes.levels : [...VALID_THINKING];
+  return { models, defaultThinkingLevels };
+}
+
+function getMergedSessions({ conv = "" } = {}) {
   const stored = readState();
   const merged = new Map();
   let maxUpdated = stored.updatedAt || 0;
@@ -156,7 +318,7 @@ function getMergedSessions({ conv = "", live = false } = {}) {
     if (belongsToConv(s, conv)) merged.set(k, s);
   }
   for (const [k, entry] of warmSessions.entries()) {
-    const data = live ? entry.sess.getLiveSnapshot() : entry.sess.getSummary();
+    const data = entry.sess.getSummary();
     if (!belongsToConv(data, conv)) continue;
     const ts = Math.max(
       entry.lastUsedAt,
@@ -210,6 +372,7 @@ async function handleApiRun(body) {
     sess.state === "error" ||
     !samePath(resolvedCwd, sess.cwd);
 
+  historyCache.delete(key);
   let reused = false;
   if (needRestart) {
     if (sess) {
@@ -323,6 +486,9 @@ const reapTimer = setInterval(async () => {
       await entry.sess.close().catch(() => {});
     }
   }
+  if (utilitySess && now - utilityLastUsedAt > UTILITY_IDLE_REAP_MS) {
+    await closeUtilitySession();
+  }
 }, 60 * 1000);
 reapTimer.unref?.();
 
@@ -363,12 +529,19 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && pathname === "/api/state") {
-      sendJson(res, 200, getMergedSessions({ live: true }));
+      sendJson(res, 200, getMergedSessions());
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/session") {
+      const key = url.searchParams.get("key") || "";
+      sendJson(res, 200, { ok: true, session: await loadSessionDetail(key) });
       return;
     }
 
     if (req.method === "POST" && pathname === "/api/state/clear") {
       const next = clearInactiveSessions();
+      historyCache.clear();
       for (const [k, entry] of warmSessions.entries()) {
         if (entry.sess.state !== "working") {
           warmSessions.delete(k);
@@ -381,7 +554,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && pathname === "/api/status") {
       const conv = url.searchParams.get("conversationId") || "";
-      const { sessions } = getMergedSessions({ conv, live: false });
+      const { sessions } = getMergedSessions({ conv });
       sendJson(res, 200, {
         ok: true,
         sessions: sessions.map((s) => ({
@@ -446,6 +619,7 @@ const server = http.createServer(async (req, res) => {
         warmSessions.delete(key);
         await entry.sess.close().catch(() => {});
       }
+      historyCache.delete(key);
       deleteSessionHistory(key);
       sendJson(res, 200, { ok: true, reset: true, session: key });
       return;
@@ -466,9 +640,11 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/settings") {
       const body = await readJsonBody(req);
+      const saved = saveSettings(body);
+      await closeUtilitySession();
       sendJson(res, 200, {
         ok: true,
-        settings: saveSettings(body),
+        settings: saved,
         settingsPath: getSettingsPath(),
       });
       return;
@@ -477,8 +653,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && pathname === "/api/models") {
       const provider = url.searchParams.get("provider") || undefined;
       const filter = url.searchParams.get("filter") || undefined;
-      const settings = loadSettings();
-      sendJson(res, 200, { ok: true, models: await listPiModels({ provider, filter, settings }) });
+      const { models, defaultThinkingLevels } = await fetchAvailableModels({ provider, filter });
+      sendJson(res, 200, { ok: true, models, defaultThinkingLevels });
       return;
     }
 
@@ -518,7 +694,10 @@ const shutdown = async () => {
   removeRuntimeInfo(process.pid);
   const all = [...warmSessions.values()];
   warmSessions.clear();
-  await Promise.all(all.map((e) => e.sess.close().catch(() => {})));
+  await Promise.all([
+    ...all.map((e) => e.sess.close().catch(() => {})),
+    closeUtilitySession(),
+  ]);
   flushStateSync();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1500).unref();
