@@ -1,6 +1,6 @@
 {
   "name": "antigravity-pi",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "description": "Dual-agent Antigravity x Pi CLI (/pi) plugin with persistent per-conversation sessions and live Pi Console UI.",
   "type": "module",
   "license": "MIT",

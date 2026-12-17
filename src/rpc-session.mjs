@@ -480,10 +480,11 @@ export class PiRpcSession {
     });
   }
 
-  _findToolCall(callId, name) {
-    for (let i = this._timeline.length - 1; i >= 0; i--) {
-      const step = this._timeline[i];
-      if (step.type !== "tools") continue;
+  _findToolCallInSteps(steps, callId, name) {
+    if (!Array.isArray(steps)) return null;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const step = steps[i];
+      if (step.type !== "tools" || !Array.isArray(step.items)) continue;
       if (callId) {
         const byId = step.items.find((t) => t.id === callId);
         if (byId) return byId;
@@ -495,6 +496,44 @@ export class PiRpcSession {
       }
     }
     return null;
+  }
+
+  _findToolCall(callId, name) {
+    const inLive = this._findToolCallInSteps(this._timeline, callId, name);
+    if (inLive) return inLive;
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (m.role !== "assistant" || !Array.isArray(m.timeline)) continue;
+      const found = this._findToolCallInSteps(m.timeline, callId, name);
+      if (found) return found;
+      break;
+    }
+    return null;
+  }
+
+  _flushTimelineAsAssistant({ aborted = false } = {}) {
+    this._finishActiveThinking();
+    this._activeTextItem = null;
+    const finalText = this.lastText || this.streamingText || "";
+    const elapsedMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : 0;
+    const timelineCopy = this._timeline.filter((s) =>
+      s.type === "tools" ? s.items.length > 0 : Boolean(s.text && s.text.trim())
+    );
+    if (finalText || this.lastError || timelineCopy.length > 0) {
+      this._pushMessage({
+        role: "assistant",
+        text: this.lastError ? `[Error] ${this.lastError}\n${finalText}`.trim() : finalText,
+        timeline: timelineCopy,
+        model: this.model,
+        thinking: this.thinking,
+        elapsedMs,
+        aborted: Boolean(aborted),
+        ts: Date.now(),
+      });
+    }
+    this.streamingText = "";
+    this.lastText = "";
+    this._timeline = [];
   }
 
   _handleRecord(line) {
@@ -648,29 +687,10 @@ export class PiRpcSession {
       case "agent_settled": {
         this.currentTool = null;
         this.activityNote = null;
-        this._finishActiveThinking();
-        this._activeTextItem = null;
         this.state = "idle";
         const finalText = this.lastText || this.streamingText || "";
+        this._flushTimelineAsAssistant({ aborted: Boolean(record.aborted) });
         this.lastText = finalText;
-        const elapsedMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : 0;
-        const timelineCopy = this._timeline.filter((s) =>
-          s.type === "tools" ? s.items.length > 0 : Boolean(s.text && s.text.trim())
-        );
-        if (finalText || this.lastError || timelineCopy.length > 0) {
-          this._pushMessage({
-            role: "assistant",
-            text: this.lastError ? `[Error] ${this.lastError}\n${finalText}`.trim() : finalText,
-            timeline: timelineCopy,
-            model: this.model,
-            thinking: this.thinking,
-            elapsedMs,
-            aborted: Boolean(record.aborted),
-            ts: Date.now(),
-          });
-        }
-        this.streamingText = "";
-        this._timeline = [];
         this._syncNow(true);
         void this._refreshStats();
         this._notifySettleWaiters();
@@ -710,6 +730,10 @@ export class PiRpcSession {
   }
 
   async send(message, delivery = "prompt") {
+    if ((delivery === "steer" || delivery === "follow_up") && this.state === "working") {
+      this._flushTimelineAsAssistant();
+      this.lastError = null;
+    }
     this.currentTask = String(message || "").trim().slice(0, 200);
     this.turnStartedAt = Date.now();
     this._pushMessage({
