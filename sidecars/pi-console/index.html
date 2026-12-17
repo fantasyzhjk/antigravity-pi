@@ -1869,13 +1869,17 @@
     }
 
     async function loadSettingsAndModels() {
-      const [settingsRes, modelsRes] = await Promise.all([
-        fetch("/api/settings").then((r) => r.json()),
-        fetch("/api/models").then((r) => r.json()).catch(() => ({ models: [] })),
-      ]);
+      const modelsPromise = fetch("/api/models").then((r) => r.json()).catch(() => ({ models: [] }));
+      const settingsRes = await fetch("/api/settings").then((r) => r.json());
       if (Array.isArray(settingsRes.validThinking) && settingsRes.validThinking.length) {
         thinkingLevels = settingsRes.validThinking;
       }
+      defaultThinkingLevels = [...thinkingLevels];
+      applySettings(settingsRes.settings || {});
+      document.getElementById("footerMeta").textContent =
+        `配置文件: ${settingsRes.settingsPath || ""}\nPi 入口: ${settingsRes.piCommand || ""}`;
+
+      const modelsRes = await modelsPromise;
       defaultThinkingLevels =
         Array.isArray(modelsRes.defaultThinkingLevels) && modelsRes.defaultThinkingLevels.length
           ? modelsRes.defaultThinkingLevels
@@ -1884,9 +1888,7 @@
       for (const m of modelsRes.models || []) {
         if (m.fullId) modelsById.set(m.fullId, m);
       }
-      applySettings(settingsRes.settings || {});
-      document.getElementById("footerMeta").textContent =
-        `配置文件: ${settingsRes.settingsPath || ""}\nPi 入口: ${settingsRes.piCommand || ""}`;
+      renderThinking();
 
       const models = modelsRes.models || [];
       document.getElementById("modelCount").textContent = `${models.length} 个可用模型`;

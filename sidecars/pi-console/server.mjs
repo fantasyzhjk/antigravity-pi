@@ -606,14 +606,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && pathname === "/api/state/clear") {
-      const next = clearInactiveSessions();
       historyCache.clear();
+      const toClose = [];
       for (const [k, entry] of warmSessions.entries()) {
         if (entry.sess.state !== "working") {
           warmSessions.delete(k);
-          await entry.sess.close().catch(() => {});
+          toClose.push(entry.sess.close().catch(() => {}));
         }
       }
+      await Promise.all(toClose);
+      const next = clearInactiveSessions();
       sendJson(res, 200, { ok: true, updatedAt: next.updatedAt });
       return;
     }
