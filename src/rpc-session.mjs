@@ -239,6 +239,7 @@ export class PiRpcSession {
     this.turnStartedAt = 0;
     this.currentTask = "";
     this.currentTool = null;
+    this.activityNote = null;
     this.turnCount = 0;
     this.toolCallCount = 0;
     this.lastText = "";
@@ -335,6 +336,7 @@ export class PiRpcSession {
       this._closed = true;
       if (this.state !== "error") this.state = "exited";
       this.currentTool = null;
+      this.activityNote = null;
       const tail = this._stderrTail.trim();
       const exitMsg = `Pi session "${this.sessionKey}" exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`;
       if (!this._closing && code && code !== 0 && !this.lastError) {
@@ -514,6 +516,7 @@ export class PiRpcSession {
     switch (record.type) {
       case "agent_start":
         this.state = "working";
+        this.activityNote = null;
         this.streamingText = "";
         this.lastError = null;
         this._timeline = [];
@@ -616,8 +619,27 @@ export class PiRpcSession {
         this._syncNow();
         break;
       }
+      case "compaction_start":
+        this.activityNote = "正在压缩上下文...";
+        this._syncNow(false);
+        break;
+      case "compaction_end":
+        this.activityNote = null;
+        this._syncNow(false);
+        break;
+      case "auto_retry_start": {
+        const attempt = record.attempt ? ` (${record.attempt}/${record.maxAttempts || "?"})` : "";
+        this.activityNote = `自动重试中${attempt}...`;
+        this._syncNow(false);
+        break;
+      }
+      case "auto_retry_end":
+        this.activityNote = null;
+        this._syncNow(false);
+        break;
       case "agent_settled": {
         this.currentTool = null;
+        this.activityNote = null;
         this._finishActiveThinking();
         this._activeTextItem = null;
         this.state = record.aborted ? "aborted" : "idle";
@@ -729,6 +751,7 @@ export class PiRpcSession {
     if (this.state === "working") {
       this.state = "aborted";
       this.currentTool = null;
+      this.activityNote = null;
       this._syncNow(true);
       this._notifySettleWaiters();
     }
@@ -852,7 +875,9 @@ export class PiRpcSession {
       cwd: this.cwd,
       currentTask: this.currentTask,
       currentTool: this.currentTool,
+      activityNote: this.activityNote,
       turnCount: this.turnCount,
+      userTurns: this.messages.filter((m) => m.role === "user").length,
       toolCallCount: this.toolCallCount,
       uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
       lastError: this.lastError,

@@ -151,6 +151,11 @@
       border: 1px solid var(--pi-border);
       color: var(--pi-muted);
     }
+    .tag.err-tag {
+      color: var(--pi-err);
+      border-color: rgba(239, 68, 68, 0.35);
+      background: rgba(239, 68, 68, 0.08);
+    }
 
     /* Main Scroll Area */
     .pane { display: none; flex: 1; min-height: 0; position: relative; }
@@ -202,6 +207,26 @@
       margin-bottom: 6px;
     }
     .turn-meta strong { color: var(--pi-fg); font-weight: 600; }
+    .turn-meta-right { display: inline-flex; align-items: center; gap: 6px; }
+    .mini-btn {
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--pi-border);
+      background: transparent;
+      color: var(--pi-muted);
+      font-size: 10.5px;
+      cursor: pointer;
+    }
+    .mini-btn:hover { color: var(--pi-fg); border-color: var(--pi-border-strong); background: var(--pi-surface-2); }
+    .prompt-body.clamped {
+      max-height: 148px;
+      overflow: hidden;
+      -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent);
+      mask-image: linear-gradient(to bottom, #000 70%, transparent);
+    }
+    .prompt-toggle { margin-top: 6px; display: inline-block; }
+    .feed-section { display: flex; flex-direction: column; gap: 16px; }
+    .feed-section:empty { display: none; }
 
     /* Antigravity-style Assistant Timeline */
     .turn-assistant {
@@ -374,6 +399,38 @@
     }
     .tool-row.running .tool-verb { color: var(--pi-ok); }
     .tool-row.error .tool-verb { color: var(--pi-err); }
+    .tool-icon {
+      width: 12px;
+      text-align: center;
+      font-size: 10.5px;
+      flex-shrink: 0;
+      color: var(--pi-ok);
+    }
+    .tool-row.error .tool-icon { color: var(--pi-err); }
+    .tool-spin {
+      width: 9px;
+      height: 9px;
+      border: 1.5px solid var(--pi-border-strong);
+      border-top-color: var(--pi-ok);
+      border-radius: 999px;
+      animation: spin 0.8s linear infinite;
+      flex-shrink: 0;
+      margin: 0 1.5px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .diff-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      max-height: 240px;
+      overflow: auto;
+      border-radius: 5px;
+    }
+    .diff-line { padding: 0 6px; white-space: pre-wrap; word-break: break-word; }
+    .diff-del { background: rgba(239, 68, 68, 0.14); color: #fca5a5; }
+    .diff-add { background: rgba(34, 197, 94, 0.14); color: #86efac; }
+    :root[data-theme="light"] .diff-del { color: #b91c1c; }
+    :root[data-theme="light"] .diff-add { color: #15803d; }
 
     /* Rendered Markdown Typography */
     .md {
@@ -406,13 +463,35 @@
       color: var(--pi-fg);
     }
     .md pre {
-      margin: 8px 0 10px;
+      margin: 0;
       padding: 10px 12px;
-      border-radius: 8px;
       background: var(--pi-pre-bg);
-      border: 1px solid var(--pi-border);
       overflow-x: auto;
     }
+    .code-wrap {
+      margin: 8px 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--pi-border);
+      overflow: hidden;
+      background: var(--pi-pre-bg);
+    }
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 3px 8px 3px 10px;
+      background: var(--pi-surface);
+      border-bottom: 1px solid var(--pi-border);
+      font-size: 10.5px;
+      color: var(--pi-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .md a { color: var(--pi-accent); text-decoration: none; }
+    .md a:hover { text-decoration: underline; }
+    .md li.task-item { list-style: none; margin-left: -16px; }
+    .task-box { display: inline-block; width: 15px; color: var(--pi-muted); }
+    .task-box.checked { color: var(--pi-ok); }
+    .table-wrap { overflow-x: auto; margin: 8px 0 10px; }
     .md pre code {
       padding: 0;
       background: transparent;
@@ -432,7 +511,7 @@
     .md table {
       width: 100%;
       border-collapse: collapse;
-      margin: 8px 0 10px;
+      margin: 0;
       font-size: 12px;
     }
     .md th, .md td {
@@ -584,7 +663,10 @@
 
     <!-- Pane 1: Live Monitor -->
     <div class="pane active" id="pane-monitor">
-      <div class="scroll-area" id="scrollArea"></div>
+      <div class="scroll-area" id="scrollArea">
+        <div class="feed-section" id="historyContainer"></div>
+        <div class="feed-section" id="liveContainer"></div>
+      </div>
       <button class="jump-bottom" id="jumpBottomBtn" type="button">↓ 回到底部</button>
     </div>
 
@@ -682,7 +764,12 @@
     }
 
     const scrollArea = document.getElementById("scrollArea");
+    const historyContainer = document.getElementById("historyContainer");
+    const liveContainer = document.getElementById("liveContainer");
     const jumpBottomBtn = document.getElementById("jumpBottomBtn");
+    let renderedHistoryKey = "";
+    let renderedLiveKey = "";
+    let deferredLiveRender = false;
 
     // Track whether user stays near bottom (smart auto-scroll)
     scrollArea.addEventListener("scroll", () => {
@@ -742,6 +829,18 @@
         if (bg && /^#|^rgb/i.test(bg.trim())) {
           document.documentElement.style.setProperty("--pi-bg", bg.trim());
         }
+        const fg = vars["--foreground"] || vars["--vscode-foreground"];
+        if (fg && /^#|^rgb/i.test(fg.trim())) {
+          document.documentElement.style.setProperty("--pi-fg", fg.trim());
+        }
+        const muted = vars["--muted-foreground"] || vars["--vscode-descriptionForeground"];
+        if (muted && /^#|^rgb/i.test(muted.trim())) {
+          document.documentElement.style.setProperty("--pi-muted", muted.trim());
+        }
+        const border = vars["--border"] || vars["--vscode-panel-border"];
+        if (border && /^#|^rgb/i.test(border.trim())) {
+          document.documentElement.style.setProperty("--pi-border", border.trim());
+        }
       }
     });
 
@@ -772,6 +871,10 @@
         const idx = codeSlots.push(`<code>${code}</code>`) - 1;
         return `\u0000CODE${idx}\u0000`;
       });
+      s = s.replace(/\[([^\]]+)\]\(((?:https?|file):\/\/[^)\s]+)\)/g, (_, label, url) => {
+        const idx = codeSlots.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`) - 1;
+        return `\u0000CODE${idx}\u0000`;
+      });
       s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
       s = s.replace(/(^|[\s(（])\*([^*\n]+)\*(?=[\s).,。，；：!?]|$)/g, "$1<em>$2</em>");
       s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
@@ -791,6 +894,7 @@
         // Fenced code block
         const fence = line.match(/^```(.*)$/);
         if (fence) {
+          const lang = escHtml((fence[1] || "").trim().split(/\s+/)[0] || "");
           const codeLines = [];
           i++;
           while (i < lines.length && !lines[i].startsWith("```")) {
@@ -798,7 +902,9 @@
             i++;
           }
           if (i < lines.length) i++;
-          out.push(`<pre><code>${escHtml(codeLines.join("\n"))}</code></pre>`);
+          out.push(
+            `<div class="code-wrap"><div class="code-head"><span>${lang || "code"}</span><button class="mini-btn" type="button" data-copy-code>复制</button></div><pre><code>${escHtml(codeLines.join("\n"))}</code></pre></div>`
+          );
           continue;
         }
 
@@ -833,7 +939,7 @@
           }
           const thead = `<thead><tr>${headers.map((c) => `<th>${renderInline(c)}</th>`).join("")}</tr></thead>`;
           const tbody = `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`).join("")}</tbody>`;
-          out.push(`<table>${thead}${tbody}</table>`);
+          out.push(`<div class="table-wrap"><table>${thead}${tbody}</table></div>`);
           continue;
         }
 
@@ -848,14 +954,21 @@
           continue;
         }
 
-        // Unordered list
+        // Unordered list (with optional task list checkboxes)
         if (/^\s*[-*+]\s+/.test(line)) {
           const items = [];
           while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-            items.push(lines[i].replace(/^\s*[-*+]\s+/, ""));
+            const rawItem = lines[i].replace(/^\s*[-*+]\s+/, "");
+            const task = rawItem.match(/^\[( |x|X)\]\s+(.*)$/);
+            if (task) {
+              const checked = task[1].toLowerCase() === "x";
+              items.push(`<li class="task-item"><span class="task-box${checked ? " checked" : ""}">${checked ? "☑" : "☐"}</span>${renderInline(task[2])}</li>`);
+            } else {
+              items.push(`<li>${renderInline(rawItem)}</li>`);
+            }
             i++;
           }
-          out.push(`<ul>${items.map((it) => `<li>${renderInline(it)}</li>`).join("")}</ul>`);
+          out.push(`<ul>${items.join("")}</ul>`);
           continue;
         }
 
@@ -949,6 +1062,39 @@
       return map[s] || s || "未知";
     }
 
+    function tryBuildEditDiff(argsText) {
+      if (!argsText) return null;
+      let parsed;
+      try { parsed = JSON.parse(argsText); } catch { return null; }
+      const pairs = Array.isArray(parsed?.edits)
+        ? parsed.edits
+        : (typeof parsed?.oldText === "string" || typeof parsed?.newText === "string")
+          ? [{ oldText: parsed.oldText || "", newText: parsed.newText || "" }]
+          : null;
+      if (!pairs || !pairs.length) return null;
+      const box = document.createElement("div");
+      box.className = "diff-box";
+      for (const p of pairs) {
+        if (typeof p.oldText === "string" && p.oldText) {
+          for (const ln of p.oldText.split("\n")) {
+            const d = document.createElement("div");
+            d.className = "diff-line diff-del";
+            d.textContent = `- ${ln}`;
+            box.appendChild(d);
+          }
+        }
+        if (typeof p.newText === "string" && p.newText) {
+          for (const ln of p.newText.split("\n")) {
+            const d = document.createElement("div");
+            d.className = "diff-line diff-add";
+            d.textContent = `+ ${ln}`;
+            box.appendChild(d);
+          }
+        }
+      }
+      return box.childNodes.length ? box : null;
+    }
+
     function buildSingleToolItem(t, itemId) {
       const det = document.createElement("details");
       det.className = "tool-item";
@@ -965,6 +1111,17 @@
       chev.className = "tool-chev";
       chev.textContent = "▶";
       row.appendChild(chev);
+
+      if (t.status === "running") {
+        const sp = document.createElement("span");
+        sp.className = "tool-spin";
+        row.appendChild(sp);
+      } else {
+        const ic = document.createElement("span");
+        ic.className = "tool-icon";
+        ic.textContent = t.status === "error" ? "✕" : "✓";
+        row.appendChild(ic);
+      }
 
       const verb = document.createElement("span");
       verb.className = "tool-verb";
@@ -994,19 +1151,29 @@
       const box = document.createElement("div");
       box.className = "tool-detail-box";
       if (t.argsText) {
-        const lbl = document.createElement("div");
-        lbl.className = "tool-detail-label";
-        lbl.textContent = "Input";
-        const pre = document.createElement("pre");
-        pre.className = "tool-detail-pre";
-        pre.textContent = t.argsText;
-        box.append(lbl, pre);
+        const diffEl = String(t.name || "").toLowerCase() === "edit" ? tryBuildEditDiff(t.argsText) : null;
+        if (diffEl) {
+          const lbl = document.createElement("div");
+          lbl.className = "tool-detail-label";
+          lbl.textContent = "Diff";
+          box.append(lbl, diffEl);
+        } else {
+          const lbl = document.createElement("div");
+          lbl.className = "tool-detail-label";
+          lbl.textContent = "Input";
+          const pre = document.createElement("pre");
+          pre.className = "tool-detail-pre";
+          pre.dataset.scrollId = `${itemId}-in`;
+          pre.textContent = t.argsText;
+          box.append(lbl, pre);
+        }
       }
       const outLbl = document.createElement("div");
       outLbl.className = "tool-detail-label";
       outLbl.textContent = t.status === "error" ? "Error Output" : "Output";
       const outPre = document.createElement("pre");
       outPre.className = "tool-detail-pre";
+      outPre.dataset.scrollId = `${itemId}-out`;
       outPre.textContent =
         t.output || (t.status === "running" ? "(running...)" : "(no output captured)");
       box.append(outLbl, outPre);
@@ -1039,10 +1206,11 @@
         if (step.type === "thinking") {
           const tb = document.createElement("div");
           tb.className = "think-body md";
+          const discId = `${prefix}-th-${step.id || sIdx}`;
+          tb.dataset.scrollId = `${discId}-body`;
           tb.innerHTML = renderMarkdown(step.text || "Thinking...");
           const det = document.createElement("details");
           det.className = "agy-disclosure";
-          const discId = `${prefix}-th-${step.id || sIdx}`;
           det.open = openDisclosures.has(discId);
           det.addEventListener("toggle", () => {
             if (det.open) openDisclosures.add(discId);
@@ -1080,19 +1248,16 @@
       });
     }
 
-    function renderTurnTimeline(block, timeline, prefix, { isLive, elapsedMs, startedAt }) {
-      // Antigravity 2-layer layout:
-      // - While running: single top-level "Working for Xs · N tools ∨" (expanded by default) with flat chronological steps inside.
-      // - When finished: single top-level "Worked for Xs · N tools ▶" (collapsed by default) containing all thinking, tools, and progress notes, followed by the final Markdown response below.
+    function renderTurnTimeline(block, timeline, prefix, { isLive, elapsedMs, startedAt, fallbackText }) {
+      // Keep the trailing text step outside the collapsible bar both while live and after settling
+      // so the final reply never jumps when a turn completes (earlier text before a tool call stays inside).
       let workSteps = timeline;
       let finalTextStep = null;
 
-      if (!isLive) {
-        const last = timeline[timeline.length - 1];
-        if (last && last.type === "text" && last.text && last.text.trim()) {
-          finalTextStep = last;
-          workSteps = timeline.slice(0, -1);
-        }
+      const last = timeline[timeline.length - 1];
+      if (last && last.type === "text" && last.text && last.text.trim()) {
+        finalTextStep = last;
+        workSteps = timeline.slice(0, -1);
       }
 
       if (workSteps.length > 0) {
@@ -1140,16 +1305,38 @@
         block.appendChild(det);
       }
 
-      if (finalTextStep) {
+      const bodyText = finalTextStep?.text ||
+        (!isLive && fallbackText && !workSteps.some((s) => s.type === "text" && s.text && s.text.includes(fallbackText))
+          ? fallbackText
+          : "");
+      if (bodyText) {
         const md = document.createElement("div");
         md.className = "md";
-        md.innerHTML = renderMarkdown(finalTextStep.text);
+        md.innerHTML = renderMarkdown(bodyText);
         block.appendChild(md);
       }
     }
 
+    function formatSessionLabel(s) {
+      let role = s.session || "default";
+      if (s.conversationId && s.session === s.conversationId) {
+        role = "主会话";
+      } else if (s.conversationId && s.session.startsWith(s.conversationId + "-")) {
+        role = s.session.slice(s.conversationId.length + 1);
+      } else if (role.length > 16) {
+        role = role.slice(0, 8);
+      }
+      const task = String(s.currentTask || "").split(/\r?\n/)[0].replace(/^[#>*\s]+/, "").trim();
+      const shortTask = task.length > 22 ? `${task.slice(0, 22)}...` : task;
+      return `[${stateText(s.state)}] ${role}${shortTask ? ` · ${shortTask}` : ""}`;
+    }
+
     function formatMetaStats(s) {
-      const parts = [`${s.turnCount || 0} 轮`, `${s.toolCallCount || 0} 工具`];
+      const userTurns = Number(s.userTurns || 0);
+      const parts = [
+        userTurns > 0 ? `${userTurns} 轮` : `${s.turnCount || 0} 步`,
+        `${s.toolCallCount || 0} 工具`,
+      ];
       const pct = s.stats?.contextUsage?.percent;
       if (typeof pct === "number" && Number.isFinite(pct) && pct > 0) {
         parts.push(`${pct < 10 ? pct.toFixed(1) : Math.round(pct)}% ctx`);
@@ -1211,7 +1398,8 @@
         for (const s of currentConvSessions) {
           const opt = document.createElement("option");
           opt.value = s.session;
-          opt.textContent = `[${stateText(s.state)}] ${s.session} · ${s.model || ""}`;
+          opt.textContent = formatSessionLabel(s);
+          opt.title = `${s.session} · ${s.model || ""}`;
           og.appendChild(opt);
         }
         sel.appendChild(og);
@@ -1223,7 +1411,8 @@
         for (const s of otherSessions) {
           const opt = document.createElement("option");
           opt.value = s.session;
-          opt.textContent = `[${stateText(s.state)}] ${s.session} · ${s.model || ""}`;
+          opt.textContent = formatSessionLabel(s);
+          opt.title = `${s.session} · ${s.model || ""}`;
           og.appendChild(opt);
         }
         sel.appendChild(og);
@@ -1241,11 +1430,16 @@
 
       if (!summary) {
         strip.classList.remove("show");
-        scrollArea.innerHTML = `
-          <div class="empty">
-            <strong>等待 /pi 任务</strong>
-            在左侧对话里输入 <code>/pi 帮我审查代码</code> 或委派任务给 Pi，这里会以 Antigravity 风格实时展示思考过程、工具动作和 Markdown 对话内容。
-          </div>`;
+        if (renderedHistoryKey !== "__empty__") {
+          renderedHistoryKey = "__empty__";
+          renderedLiveKey = "";
+          historyContainer.innerHTML = `
+            <div class="empty">
+              <strong>等待 /pi 任务</strong>
+              在左侧对话里输入 <code>/pi 帮我审查代码</code> 或委派任务给 Pi，这里会以 Antigravity 风格实时展示思考过程、工具动作和 Markdown 对话内容。
+            </div>`;
+          liveContainer.innerHTML = "";
+        }
         return;
       }
 
@@ -1265,91 +1459,184 @@
 
       strip.classList.add("show");
       document.getElementById("stateDot").className = `dot ${current.state || ""}`;
-      document.getElementById("stateLabel").textContent = stateText(current.state);
+      document.getElementById("stateLabel").textContent = current.activityNote || stateText(current.state);
       document.getElementById("modelTag").textContent = current.model || "-";
       document.getElementById("thinkingTag").textContent = `thinking: ${current.thinking || "-"}`;
       document.getElementById("accessTag").textContent = current.access || "-";
       document.getElementById("metaStats").textContent = formatMetaStats(current);
 
       const prevScrollTop = scrollArea.scrollTop;
-      scrollArea.innerHTML = "";
 
       if (!cachedEntry && (summary.turnCount || 0) > 0) {
-        scrollArea.innerHTML = `<div class="empty"><strong>正在加载会话历史...</strong></div>`;
+        if (renderedHistoryKey !== `__loading__:${summary.session}`) {
+          renderedHistoryKey = `__loading__:${summary.session}`;
+          renderedLiveKey = "";
+          historyContainer.innerHTML = `<div class="empty"><strong>正在加载会话历史...</strong></div>`;
+          liveContainer.innerHTML = "";
+        }
         return;
       }
 
       const msgs = Array.isArray(current.messages) ? current.messages : [];
-      msgs.forEach((m, idx) => {
-        if (m.role === "user") {
-          const card = document.createElement("div");
-          card.className = "turn-user";
-          const meta = document.createElement("div");
-          meta.className = "turn-meta";
-          meta.innerHTML = `<strong>Antigravity → Pi</strong><span>${fmtTime(m.ts)}</span>`;
-          const md = document.createElement("div");
-          md.className = "md";
-          md.innerHTML = renderMarkdown(m.text || "");
-          card.append(meta, md);
-          scrollArea.appendChild(card);
-        } else {
+      const lastMsg = msgs[msgs.length - 1];
+      const historyKey = `${current.session}:${msgs.length}:${lastMsg?.ts || 0}:${(lastMsg?.text || "").length}`;
+      if (historyKey !== renderedHistoryKey) {
+        renderedHistoryKey = historyKey;
+        historyContainer.innerHTML = "";
+        msgs.forEach((m, idx) => {
+          if (m.role === "user") {
+            const card = document.createElement("div");
+            card.className = "turn-user";
+            const meta = document.createElement("div");
+            meta.className = "turn-meta";
+            const left = document.createElement("strong");
+            left.textContent = "Antigravity → Pi";
+            const right = document.createElement("span");
+            right.className = "turn-meta-right";
+            const timeEl = document.createElement("span");
+            timeEl.textContent = fmtTime(m.ts);
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "mini-btn";
+            copyBtn.textContent = "复制";
+            copyBtn.dataset.copyText = m.text || "";
+            right.append(timeEl, copyBtn);
+            meta.append(left, right);
+
+            const md = document.createElement("div");
+            md.className = "md prompt-body";
+            md.innerHTML = renderMarkdown(m.text || "");
+            card.append(meta, md);
+
+            const rawText = m.text || "";
+            const isLong = rawText.length > 360 || (rawText.match(/\n/g) || []).length > 6;
+            if (isLong) {
+              const promptId = `prompt-${current.session}-${idx}`;
+              const expanded = openDisclosures.has(promptId);
+              if (!expanded) md.classList.add("clamped");
+              const toggle = document.createElement("button");
+              toggle.type = "button";
+              toggle.className = "mini-btn prompt-toggle";
+              toggle.textContent = expanded ? "收起" : `展开全部 (${rawText.length} 字)`;
+              toggle.onclick = () => {
+                const nowOpen = md.classList.toggle("clamped") === false;
+                if (nowOpen) openDisclosures.add(promptId);
+                else openDisclosures.delete(promptId);
+                toggle.textContent = nowOpen ? "收起" : `展开全部 (${rawText.length} 字)`;
+              };
+              card.appendChild(toggle);
+            }
+            historyContainer.appendChild(card);
+          } else {
+            const block = document.createElement("div");
+            block.className = "turn-assistant";
+
+            const meta = document.createElement("div");
+            meta.className = "turn-meta";
+            const left = document.createElement("strong");
+            left.textContent = `Pi · ${m.model || current.model || ""}`;
+            const right = document.createElement("span");
+            right.className = "turn-meta-right";
+            if (m.aborted) {
+              const ab = document.createElement("span");
+              ab.className = "tag err-tag";
+              ab.textContent = "已中止";
+              right.appendChild(ab);
+            }
+            const dur = m.elapsedMs ? ` · ${fmtDuration(m.elapsedMs)}` : "";
+            const timeEl = document.createElement("span");
+            timeEl.textContent = `${fmtTime(m.ts)}${dur}`;
+            right.appendChild(timeEl);
+            if (m.text) {
+              const copyBtn = document.createElement("button");
+              copyBtn.type = "button";
+              copyBtn.className = "mini-btn";
+              copyBtn.textContent = "复制";
+              copyBtn.dataset.copyText = m.text;
+              right.appendChild(copyBtn);
+            }
+            meta.append(left, right);
+            block.appendChild(meta);
+
+            if (Array.isArray(m.timeline) && m.timeline.length) {
+              renderTurnTimeline(block, m.timeline, `${current.session}-m${idx}`, {
+                isLive: false,
+                elapsedMs: m.elapsedMs,
+                fallbackText: m.text || "",
+              });
+            } else if (m.text) {
+              const md = document.createElement("div");
+              md.className = "md";
+              md.innerHTML = renderMarkdown(m.text);
+              block.appendChild(md);
+            }
+            historyContainer.appendChild(block);
+          }
+        });
+      }
+
+      // Live in-flight turn (only repaints #liveContainer; deferred if user is selecting text inside it)
+      if (current.state === "working") {
+        const liveTimeline = Array.isArray(current.liveTimeline) ? current.liveTimeline : [];
+        const liveKey = `${current.session}:${msgs.length}:${current.activityNote || ""}:${current.updatedAt || 0}:${liveTimeline.length}`;
+        const selObj = window.getSelection?.();
+        const selectingInsideLive =
+          selObj && !selObj.isCollapsed && liveContainer.contains(selObj.anchorNode);
+        if (selectingInsideLive) {
+          deferredLiveRender = true;
+        } else if (liveKey !== renderedLiveKey || deferredLiveRender) {
+          deferredLiveRender = false;
+          renderedLiveKey = liveKey;
+          const savedScrolls = new Map();
+          liveContainer.querySelectorAll("[data-scroll-id]").forEach((el) => {
+            if (el.scrollTop > 0) savedScrolls.set(el.dataset.scrollId, el.scrollTop);
+          });
+          liveContainer.innerHTML = "";
+
           const block = document.createElement("div");
           block.className = "turn-assistant";
 
           const meta = document.createElement("div");
           meta.className = "turn-meta";
-          const dur = m.elapsedMs ? ` · ${fmtDuration(m.elapsedMs)}` : "";
-          meta.innerHTML = `<strong>Pi · ${escHtml(m.model || current.model || "")}</strong><span>${fmtTime(m.ts)}${dur}</span>`;
+          const who = document.createElement("strong");
+          who.textContent = `Pi · ${current.model || ""}`;
+          const liveSpan = document.createElement("span");
+          liveSpan.style.color = "var(--pi-ok)";
+          if (current.activityNote) {
+            liveSpan.textContent = current.activityNote;
+          } else if (current.turnStartedAt) {
+            liveSpan.dataset.liveSince = String(current.turnStartedAt);
+            liveSpan.dataset.liveFmt = "turn";
+            fmtLiveTimerText(liveSpan, Date.now());
+          } else {
+            liveSpan.textContent = "实时输出中...";
+          }
+          meta.append(who, liveSpan);
           block.appendChild(meta);
 
-          if (Array.isArray(m.timeline) && m.timeline.length) {
-            renderTurnTimeline(block, m.timeline, `${current.session}-m${idx}`, {
-              isLive: false,
-              elapsedMs: m.elapsedMs,
+          if (liveTimeline.length) {
+            // Reuse the final message index prefix so expanded items stay open when the turn settles
+            renderTurnTimeline(block, liveTimeline, `${current.session}-m${msgs.length}`, {
+              isLive: true,
+              startedAt: current.turnStartedAt,
             });
-          } else if (m.text) {
-            const md = document.createElement("div");
-            md.className = "md";
-            md.innerHTML = renderMarkdown(m.text);
-            block.appendChild(md);
+          } else {
+            const p = document.createElement("div");
+            p.className = "md";
+            p.innerHTML = `<p style="color:var(--pi-muted);">${escHtml(current.activityNote || "正在思考或执行工具...")}</p>`;
+            block.appendChild(p);
           }
-          scrollArea.appendChild(block);
-        }
-      });
+          liveContainer.appendChild(block);
 
-      // Live in-flight turn (chronological timeline)
-      if (current.state === "working") {
-        const block = document.createElement("div");
-        block.className = "turn-assistant";
-
-        const meta = document.createElement("div");
-        meta.className = "turn-meta";
-        const who = document.createElement("strong");
-        who.textContent = `Pi · ${current.model || ""}`;
-        const liveSpan = document.createElement("span");
-        liveSpan.style.color = "var(--pi-ok)";
-        if (current.turnStartedAt) {
-          liveSpan.dataset.liveSince = String(current.turnStartedAt);
-          liveSpan.dataset.liveFmt = "turn";
-          fmtLiveTimerText(liveSpan, Date.now());
-        } else {
-          liveSpan.textContent = "实时输出中...";
-        }
-        meta.append(who, liveSpan);
-        block.appendChild(meta);
-
-        if (Array.isArray(current.liveTimeline) && current.liveTimeline.length) {
-          renderTurnTimeline(block, current.liveTimeline, `${current.session}-live`, {
-            isLive: true,
-            startedAt: current.turnStartedAt,
+          savedScrolls.forEach((top, id) => {
+            const el = liveContainer.querySelector(`[data-scroll-id="${CSS.escape(id)}"]`);
+            if (el) el.scrollTop = top;
           });
-        } else {
-          const p = document.createElement("div");
-          p.className = "md";
-          p.innerHTML = `<p style="color:var(--pi-muted);">正在思考或执行工具...</p>`;
-          block.appendChild(p);
         }
-        scrollArea.appendChild(block);
+      } else if (renderedLiveKey) {
+        renderedLiveKey = "";
+        deferredLiveRender = false;
+        liveContainer.innerHTML = "";
       }
 
       if (autoFollow) {
@@ -1358,6 +1645,31 @@
         scrollArea.scrollTop = prevScrollTop;
       }
     }
+
+    document.addEventListener("selectionchange", () => {
+      if (!deferredLiveRender) return;
+      const selObj = window.getSelection?.();
+      if (!selObj || selObj.isCollapsed || !liveContainer.contains(selObj.anchorNode)) {
+        deferredLiveRender = false;
+        renderedLiveKey = "";
+        renderMonitor();
+      }
+    });
+
+    scrollArea.addEventListener("click", async (e) => {
+      const btn = e.target.closest?.("[data-copy-code], [data-copy-text]");
+      if (!btn) return;
+      const text = btn.hasAttribute("data-copy-code")
+        ? btn.closest(".code-wrap")?.querySelector("code")?.textContent || ""
+        : btn.dataset.copyText || "";
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        const orig = btn.textContent;
+        btn.textContent = "已复制";
+        setTimeout(() => { btn.textContent = orig; }, 1200);
+      } catch {}
+    });
 
     document.getElementById("sessionSelect").onchange = (e) => {
       selectedSessionKey = e.target.value;

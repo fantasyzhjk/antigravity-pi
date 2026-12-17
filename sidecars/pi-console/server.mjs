@@ -253,6 +253,7 @@ async function loadSessionDetail(key) {
     return {
       messages: mapped.messages,
       turnCount: mapped.turnCount || meta.turnCount || 0,
+      userTurns: mapped.messages.filter((m) => m.role === "user").length,
       toolCallCount: mapped.toolCallCount || meta.toolCallCount || 0,
       stats,
     };
@@ -260,7 +261,14 @@ async function loadSessionDetail(key) {
 
   if (sessionFile !== meta.sessionFile || JSON.stringify(loaded.stats) !== JSON.stringify(meta.stats || null)) {
     upsertSessionState(
-      { ...meta, sessionFile, stats: loaded.stats, turnCount: loaded.turnCount, toolCallCount: loaded.toolCallCount },
+      {
+        ...meta,
+        sessionFile,
+        stats: loaded.stats,
+        turnCount: loaded.turnCount,
+        userTurns: loaded.userTurns,
+        toolCallCount: loaded.toolCallCount,
+      },
       { persist: true }
     );
   }
@@ -332,7 +340,7 @@ function getMergedSessions({ conv = "" } = {}) {
   return { updatedAt: maxUpdated || Date.now(), sessions };
 }
 
-async function handleApiRun(body) {
+async function handleApiRun(body, { signal } = {}) {
   const message = String(body.message || "").trim();
   if (!message) throw new HttpError(400, "message is required");
 
@@ -394,6 +402,10 @@ async function handleApiRun(body) {
       persistSession: true,
     });
     await sess.start();
+    if (signal?.aborted) {
+      await sess.close().catch(() => {});
+      return { ok: false, session: key, reused: false, state: "aborted", elapsedMs: Date.now() - started, reply: "", error: "Client disconnected" };
+    }
     warmSessions.set(key, { sess, lastUsedAt: Date.now() });
   } else {
     reused = true;
@@ -406,8 +418,22 @@ async function handleApiRun(body) {
     }
   }
 
-  await sess.send(message, "prompt");
-  const wr = await sess.waitForSettled(RUN_TIMEOUT_SEC);
+  const onClientAbort = () => {
+    if (sess && sess.state === "working") {
+      void sess.abort().catch(() => {});
+    }
+  };
+  signal?.addEventListener("abort", onClientAbort, { once: true });
+  let wr;
+  try {
+    if (signal?.aborted) {
+      return { ok: false, session: key, reused, state: "aborted", elapsedMs: Date.now() - started, reply: "", error: "Client disconnected" };
+    }
+    await sess.send(message, "prompt");
+    wr = await sess.waitForSettled(RUN_TIMEOUT_SEC);
+  } finally {
+    signal?.removeEventListener("abort", onClientAbort);
+  }
   const curEntry = warmSessions.get(key);
   if (curEntry) curEntry.lastUsedAt = Date.now();
 
@@ -574,7 +600,12 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && pathname === "/api/run") {
       const body = await readJsonBody(req);
-      sendJson(res, 200, await handleApiRun(body));
+      const ac = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) ac.abort();
+      });
+      const result = await handleApiRun(body, { signal: ac.signal });
+      if (!res.writableEnded) sendJson(res, 200, result);
       return;
     }
 

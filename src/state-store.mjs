@@ -89,6 +89,7 @@ function toMetaEntry(snapshot, updatedAt) {
     currentTask: String(snapshot.currentTask || "").slice(0, 200),
     currentTool: snapshot.currentTool || null,
     turnCount: Number(snapshot.turnCount || 0),
+    userTurns: Number(snapshot.userTurns || 0),
     toolCallCount: Number(snapshot.toolCallCount || 0),
     startedAt: Number(snapshot.startedAt || 0),
     turnStartedAt: Number(snapshot.turnStartedAt || 0),
