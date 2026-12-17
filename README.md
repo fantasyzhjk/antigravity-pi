@@ -1,10 +1,10 @@
 # antigravity-pi (`/pi`)
 
-Zero-MCP dual-agent plugin for **Google Antigravity × Pi CLI**.
+Dual-agent plugin for **Google Antigravity × Pi CLI**.
 
 - **Antigravity (Gemini)**: Requirements, task scoping, and final `git diff` verification.
-- **Pi (`src/cli.mjs` over `pi --mode rpc`)**: Executed via Antigravity's native `run_command` background task—**no 180s MCP timeout, zero polling, automatic reactive wakeup**, with persistent per-conversation memory (`~/.gemini/config/antigravity-pi-sessions/`).
-- **Pi 控制台 (Sidecar UI)**: Live Antigravity-style chronological timeline (Markdown thinking, expandable tool inputs/outputs, Markdown responses, smart auto-scroll) + visual Config tab (proxy, default model, thinking level, access mode, one-click RPC test).
+- **Pi (`src/cli.mjs` over `pi --mode rpc`)**: Runs Pi CLI tasks through the Pi Console sidecar with persistent per-conversation sessions (`~/.gemini/config/antigravity-pi-sessions/`).
+- **Pi 控制台 (Sidecar UI)**: Sidecar panel with two tabs — **实时对话** (session switcher, status strip, collapsible thinking, expandable tool calls with edit diffs, Markdown responses) and **配置** (proxy, default model & thinking level, default tool access, `--no-extensions`, and RPC connectivity test).
 
 ## Install
 
