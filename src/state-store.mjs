@@ -96,7 +96,6 @@ function toMetaEntry(snapshot, updatedAt) {
     lastError: snapshot.lastError || null,
     stats: snapshot.stats || null,
     recentSteps: Array.isArray(snapshot.recentSteps) ? snapshot.recentSteps.slice(-10) : [],
-    outputPreview: String(snapshot.outputPreview || "").slice(0, 240),
     updatedAt,
   };
 }
@@ -138,8 +137,8 @@ function ensureStateLoaded() {
         if (!s || typeof s !== "object") continue;
         if (Array.isArray(s.messages) || Array.isArray(s.liveTimeline)) migrated = true;
         const normalized = toMetaEntry({ ...s, session: s.session || k }, Number(s.updatedAt || updatedAt));
-        // On fresh load, no child processes are alive yet; normalize stale active states.
-        if (normalized.state === "working" || normalized.state === "starting") {
+        // On fresh load, no child processes are alive yet; normalize any non-terminal state to exited.
+        if (normalized.state !== "exited" && normalized.state !== "error") {
           normalized.state = "exited";
           normalized.currentTool = null;
           migrated = true;

@@ -137,7 +137,7 @@
       animation: pulse 1.5s infinite;
     }
     .dot.idle { background: var(--pi-accent); }
-    .dot.error, .dot.aborted { background: var(--pi-err); }
+    .dot.error { background: var(--pi-err); }
     @keyframes pulse {
       0%, 100% { opacity: 1; }
       50% { opacity: 0.45; }
@@ -846,6 +846,24 @@
     });
 
     // Tabs
+    let settingsLoaded = false;
+    let settingsLoadingPromise = null;
+    function ensureSettingsLoaded() {
+      if (settingsLoaded) return Promise.resolve();
+      if (settingsLoadingPromise) return settingsLoadingPromise;
+      settingsLoadingPromise = loadSettingsAndModels()
+        .then(() => {
+          settingsLoaded = true;
+        })
+        .catch((err) => {
+          showStatus(`初始化失败: ${err.message}`, "err");
+        })
+        .finally(() => {
+          settingsLoadingPromise = null;
+        });
+      return settingsLoadingPromise;
+    }
+
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.onclick = () => {
         document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
@@ -854,6 +872,7 @@
         const tab = btn.dataset.tab;
         document.getElementById(`pane-${tab}`).classList.add("active");
         document.getElementById("monitorChrome").style.display = tab === "monitor" ? "flex" : "none";
+        if (tab === "settings") void ensureSettingsLoaded();
       };
     });
 
@@ -1059,7 +1078,7 @@
     }
 
     function stateText(s) {
-      const map = { working: "执行中", idle: "待命", starting: "启动中", aborted: "已中止", exited: "已关闭", error: "出错" };
+      const map = { working: "执行中", idle: "待命", exited: "已关闭", error: "出错" };
       return map[s] || s || "未知";
     }
 
@@ -1949,7 +1968,6 @@
       }
     };
 
-    loadSettingsAndModels().catch((err) => showStatus(`初始化失败: ${err.message}`, "err"));
     pollState();
     connectEvents();
     setInterval(tickLiveTimers, 1000);

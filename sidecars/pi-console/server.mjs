@@ -18,7 +18,6 @@ import {
   readState,
   onStateChange,
   getSessionState,
-  upsertSessionState,
   findSessionFile,
   flushStateSync,
   clearInactiveSessions,
@@ -302,22 +301,8 @@ async function loadSessionDetail(key) {
     };
   });
 
-  if (sessionFile !== meta.sessionFile || JSON.stringify(loaded.stats) !== JSON.stringify(meta.stats || null)) {
-    upsertSessionState(
-      {
-        ...meta,
-        sessionFile,
-        stats: loaded.stats,
-        turnCount: loaded.turnCount,
-        userTurns: loaded.userTurns,
-        toolCallCount: loaded.toolCallCount,
-      },
-      { persist: true }
-    );
-  }
-  const latestMeta = getSessionState(key) || meta;
   const detail = {
-    ...latestMeta,
+    ...meta,
     sessionFile,
     stats: loaded.stats,
     turnCount: loaded.turnCount,
@@ -327,7 +312,7 @@ async function loadSessionDetail(key) {
     liveTimeline: [],
   };
   setHistoryCache(key, {
-    updatedAt: latestMeta.updatedAt || 0,
+    updatedAt: meta.updatedAt || 0,
     fileMtimeMs: fileStat.mtimeMs,
     fileSize: fileStat.size,
     session: detail,
@@ -372,7 +357,13 @@ function getMergedSessions({ conv = "" } = {}) {
   const merged = new Map();
   let maxUpdated = stored.updatedAt || 0;
   for (const [k, s] of Object.entries(stored.sessions)) {
-    if (belongsToConv(s, conv)) merged.set(k, s);
+    if (!belongsToConv(s, conv)) continue;
+    const isAlive = warmSessions.has(k);
+    if (!isAlive && s.state !== "exited" && s.state !== "error") {
+      merged.set(k, { ...s, state: "exited", currentTool: null });
+    } else {
+      merged.set(k, s);
+    }
   }
   for (const [k, entry] of warmSessions.entries()) {
     const data = entry.sess.getSummary();
@@ -453,7 +444,7 @@ async function handleApiRun(body, { signal } = {}) {
     await sess.start();
     if (signal?.aborted) {
       await sess.close().catch(() => {});
-      return { ok: false, session: key, reused: false, state: "aborted", elapsedMs: Date.now() - started, reply: "", error: "Client disconnected" };
+      return { ok: false, session: key, reused: false, state: "exited", elapsedMs: Date.now() - started, reply: "", error: "Client disconnected" };
     }
     warmSessions.set(key, { sess, lastUsedAt: Date.now() });
   } else {
@@ -476,7 +467,7 @@ async function handleApiRun(body, { signal } = {}) {
   let wr;
   try {
     if (signal?.aborted) {
-      return { ok: false, session: key, reused, state: "aborted", elapsedMs: Date.now() - started, reply: "", error: "Client disconnected" };
+      return { ok: false, session: key, reused, state: sess.state, elapsedMs: Date.now() - started, reply: "", error: "Client disconnected" };
     }
     await sess.send(message, "prompt");
     wr = await sess.waitForSettled(RUN_TIMEOUT_SEC);
@@ -780,7 +771,10 @@ const shutdown = async () => {
   ]);
   flushStateSync();
   server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 1500).unref();
+  setTimeout(() => {
+    flushStateSync();
+    process.exit(0);
+  }, 3500).unref();
 };
 process.once("SIGINT", () => void shutdown());
 process.once("SIGTERM", () => void shutdown());

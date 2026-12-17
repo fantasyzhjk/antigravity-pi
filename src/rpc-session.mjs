@@ -234,7 +234,7 @@ export class PiRpcSession {
     const convMatch = String(this.sessionKey).match(UUID_PREFIX_RE);
     this.conversationId = convMatch ? convMatch[1].toLowerCase() : null;
 
-    this.state = "starting"; // starting | idle | working | aborted | exited | error
+    this.state = "idle"; // idle | working | error | exited
     this.startedAt = Date.now();
     this.turnStartedAt = 0;
     this.currentTask = "";
@@ -245,7 +245,6 @@ export class PiRpcSession {
     this.lastText = "";
     this.streamingText = "";
     this.lastError = null;
-    this.usage = null;
     this.sessionFile = options.sessionFile || null;
     this.stats = null;
     this.messages = [];
@@ -541,7 +540,6 @@ export class PiRpcSession {
         this._syncThrottled();
         break;
       case "message_update": {
-        if (record.usage) this.usage = record.usage;
         const ev = record.assistantMessageEvent;
         if (ev?.type === "text_start") {
           this._ensureActiveText();
@@ -652,7 +650,7 @@ export class PiRpcSession {
         this.activityNote = null;
         this._finishActiveThinking();
         this._activeTextItem = null;
-        this.state = record.aborted ? "aborted" : "idle";
+        this.state = "idle";
         const finalText = this.lastText || this.streamingText || "";
         this.lastText = finalText;
         const elapsedMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : 0;
@@ -711,18 +709,17 @@ export class PiRpcSession {
     });
   }
 
-  async send(message, delivery = "auto") {
-    const isWorking = this.state === "working";
+  async send(message, delivery = "prompt") {
     this.currentTask = String(message || "").trim().slice(0, 200);
     this.turnStartedAt = Date.now();
     this._pushMessage({
       role: "user",
       text: message,
-      delivery: isWorking && delivery === "auto" ? "steer" : delivery,
+      delivery,
       ts: Date.now(),
     });
 
-    if (delivery === "steer" || (delivery === "auto" && isWorking)) {
+    if (delivery === "steer") {
       this._syncNow();
       return this.sendCommand("steer", { message });
     }
@@ -759,7 +756,7 @@ export class PiRpcSession {
     await this.sendCommand("clear_queue", {}).catch(() => {});
     const res = await this.sendCommand("abort", {}, 20000);
     if (this.state === "working") {
-      this.state = "aborted";
+      this.state = "idle";
       this.currentTool = null;
       this.activityNote = null;
       this._syncNow(true);
@@ -789,7 +786,7 @@ export class PiRpcSession {
   }
 
   waitForSettled(timeoutSec = 120) {
-    if (this.state !== "working" && this.state !== "starting") {
+    if (this.state !== "working") {
       return Promise.resolve({
         settled: true,
         state: this.state,
@@ -835,6 +832,9 @@ export class PiRpcSession {
     if (!this._closed) {
       try { child.kill("SIGKILL"); } catch {}
     }
+    if (this.state !== "error") this.state = "exited";
+    this.currentTool = null;
+    this.activityNote = null;
     this._syncNow(true);
   }
 
@@ -872,8 +872,6 @@ export class PiRpcSession {
   }
 
   getSummary() {
-    const raw = this.state === "working" ? this.streamingText || this.lastText : this.lastText;
-    const outputPreview = raw.length > 220 ? `${raw.slice(0, 220)}...` : raw;
     return {
       session: this.sessionKey,
       conversationId: this.conversationId,
@@ -893,7 +891,6 @@ export class PiRpcSession {
       lastError: this.lastError,
       stats: this.stats,
       recentSteps: this._compactRecentSteps(10),
-      outputPreview,
     };
   }
 
@@ -910,7 +907,6 @@ export class PiRpcSession {
       ...this.getSummary(),
       startedAt: this.startedAt,
       turnStartedAt: this.turnStartedAt,
-      usage: this.usage,
       liveTimeline,
       messages: this.messages,
     };
