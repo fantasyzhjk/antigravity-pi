@@ -248,6 +248,8 @@ export class PiRpcSession {
     this.sessionFile = options.sessionFile || null;
     this.stats = null;
     this.messages = [];
+    this._historyRev = 0;
+    this._pendingDeliveries = [];
     this._timeline = []; // ordered chronological steps: thinking | tools | text
     this._activeThinkingItem = null;
     this._activeTextItem = null;
@@ -290,6 +292,7 @@ export class PiRpcSession {
     if (this.messages.length > MAX_MESSAGES) {
       this.messages.splice(0, this.messages.length - MAX_MESSAGES);
     }
+    this._historyRev += 1;
   }
 
   async start() {
@@ -370,6 +373,7 @@ export class PiRpcSession {
     if (msgRes?.messages) {
       const mapped = mapAgentMessagesToUi(msgRes.messages);
       this.messages = mapped.messages;
+      this._historyRev += 1;
       this.turnCount = mapped.turnCount;
       this.toolCallCount = mapped.toolCallCount;
       if (mapped.lastText) this.lastText = mapped.lastText;
@@ -480,10 +484,9 @@ export class PiRpcSession {
     });
   }
 
-  _findToolCallInSteps(steps, callId, name) {
-    if (!Array.isArray(steps)) return null;
-    for (let i = steps.length - 1; i >= 0; i--) {
-      const step = steps[i];
+  _findToolCall(callId, name) {
+    for (let i = this._timeline.length - 1; i >= 0; i--) {
+      const step = this._timeline[i];
       if (step.type !== "tools" || !Array.isArray(step.items)) continue;
       if (callId) {
         const byId = step.items.find((t) => t.id === callId);
@@ -494,19 +497,6 @@ export class PiRpcSession {
           return step.items[j];
         }
       }
-    }
-    return null;
-  }
-
-  _findToolCall(callId, name) {
-    const inLive = this._findToolCallInSteps(this._timeline, callId, name);
-    if (inLive) return inLive;
-    for (let i = this.messages.length - 1; i >= 0; i--) {
-      const m = this.messages[i];
-      if (m.role !== "assistant" || !Array.isArray(m.timeline)) continue;
-      const found = this._findToolCallInSteps(m.timeline, callId, name);
-      if (found) return found;
-      break;
     }
     return null;
   }
@@ -563,6 +553,7 @@ export class PiRpcSession {
 
     switch (record.type) {
       case "agent_start":
+        if (this._timeline.length > 0) this._flushTimelineAsAssistant();
         this.state = "working";
         this.activityNote = null;
         this.streamingText = "";
@@ -611,7 +602,26 @@ export class PiRpcSession {
       }
       case "message_end": {
         const msg = record.message;
-        if (msg?.role === "assistant") {
+        if (msg?.role === "user") {
+          if (this._timeline.length > 0 || this.streamingText || this.lastText) {
+            this._flushTimelineAsAssistant();
+            this.lastError = null;
+          }
+          const text = extractAssistantText(msg);
+          const delivery = this._pendingDeliveries.shift() || "prompt";
+          if (text) {
+            this.currentTask = text.slice(0, 200);
+            this._pushMessage({
+              role: "user",
+              text,
+              delivery,
+              ts: msg.timestamp || Date.now(),
+            });
+          }
+          this.turnStartedAt = Date.now();
+          if (delivery !== "prompt") this.activityNote = null;
+          this._syncNow(false);
+        } else if (msg?.role === "assistant") {
           this._finishActiveThinking();
           const text = extractAssistantText(msg);
           if (text) {
@@ -687,6 +697,7 @@ export class PiRpcSession {
       case "agent_settled": {
         this.currentTool = null;
         this.activityNote = null;
+        this._pendingDeliveries = [];
         this.state = "idle";
         const finalText = this.lastText || this.streamingText || "";
         this._flushTimelineAsAssistant({ aborted: Boolean(record.aborted) });
@@ -730,27 +741,27 @@ export class PiRpcSession {
   }
 
   async send(message, delivery = "prompt") {
-    if ((delivery === "steer" || delivery === "follow_up") && this.state === "working") {
-      this._flushTimelineAsAssistant();
-      this.lastError = null;
+    if (delivery === "steer" || delivery === "follow_up") {
+      this._pendingDeliveries.push(delivery);
+      this.activityNote =
+        delivery === "steer"
+          ? "已排队中途纠正，等待当前步骤完成..."
+          : "已排队追加指令，等待当前轮次完成...";
+      this._syncNow(false);
+      try {
+        return await this.sendCommand(delivery, { message });
+      } catch (err) {
+        const idx = this._pendingDeliveries.lastIndexOf(delivery);
+        if (idx !== -1) this._pendingDeliveries.splice(idx, 1);
+        this.activityNote = null;
+        this._syncNow(false);
+        throw err;
+      }
     }
+
     this.currentTask = String(message || "").trim().slice(0, 200);
     this.turnStartedAt = Date.now();
-    this._pushMessage({
-      role: "user",
-      text: message,
-      delivery,
-      ts: Date.now(),
-    });
-
-    if (delivery === "steer") {
-      this._syncNow();
-      return this.sendCommand("steer", { message });
-    }
-    if (delivery === "follow_up") {
-      this._syncNow();
-      return this.sendCommand("follow_up", { message });
-    }
+    this._pendingDeliveries = ["prompt"];
     this.state = "working";
     this.streamingText = "";
     this.lastText = "";
@@ -762,12 +773,14 @@ export class PiRpcSession {
     try {
       const data = await this.sendCommand("prompt", { message });
       if (data?.disposition === "handled") {
+        this._pendingDeliveries = [];
         this.state = "idle";
         this._syncNow(true);
         this._notifySettleWaiters();
       }
       return data;
     } catch (err) {
+      this._pendingDeliveries = [];
       this.state = "idle";
       this.lastError = err.message;
       this._syncNow(true);
@@ -783,6 +796,8 @@ export class PiRpcSession {
       this.state = "idle";
       this.currentTool = null;
       this.activityNote = null;
+      this._pendingDeliveries = [];
+      this._flushTimelineAsAssistant({ aborted: true });
       this._syncNow(true);
       this._notifySettleWaiters();
     }
@@ -931,6 +946,7 @@ export class PiRpcSession {
       ...this.getSummary(),
       startedAt: this.startedAt,
       turnStartedAt: this.turnStartedAt,
+      historyRev: this._historyRev,
       liveTimeline,
       messages: this.messages,
     };

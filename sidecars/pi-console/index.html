@@ -1548,19 +1548,7 @@
 
       const msgs = Array.isArray(current.messages) ? current.messages : [];
       const lastMsg = msgs[msgs.length - 1];
-      let histToolState = 0;
-      for (const m of msgs) {
-        if (m.role === "assistant" && Array.isArray(m.timeline)) {
-          for (const s of m.timeline) {
-            if (s.type === "tools" && Array.isArray(s.items)) {
-              for (const t of s.items) {
-                if (t.status === "running") histToolState += 1;
-              }
-            }
-          }
-        }
-      }
-      const historyKey = `${current.session}:${msgs.length}:${lastMsg?.ts || 0}:${(lastMsg?.text || "").length}:${histToolState}`;
+      const historyKey = `${current.session}:${current.historyRev ?? msgs.length}:${lastMsg?.ts || 0}`;
       if (historyKey !== renderedHistoryKey) {
         renderedHistoryKey = historyKey;
         historyContainer.innerHTML = "";

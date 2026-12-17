@@ -448,6 +448,12 @@ async function handleApiRun(body, { signal } = {}) {
     }
     warmSessions.set(key, { sess, lastUsedAt: Date.now() });
   } else {
+    if (sess.state === "working") {
+      throw new HttpError(
+        409,
+        `Session "${key}" is currently working. Use steer/follow-up, abort, or pass --session <role> to run in parallel.`
+      );
+    }
     reused = true;
     entry.lastUsedAt = Date.now();
     if (body.model && body.model !== sess.model) {
