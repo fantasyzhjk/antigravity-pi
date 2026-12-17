@@ -114,9 +114,6 @@ export class PiRpcSession {
     this.toolCallCount = 0;
     this.lastText = "";
     this.streamingText = "";
-    this.streamingThinking = "";
-    this.thinkingStartedAt = 0;
-    this.thinkingDurationMs = 0;
     this.lastError = null;
     this.usage = null;
     const prior = this.persistSession && this.publishState ? getSessionState(this.sessionKey) : null;
@@ -133,25 +130,27 @@ export class PiRpcSession {
     this._pending = new Map();
     this._settleWaiters = [];
     this._stdoutBuf = Buffer.alloc(0);
+    this._stderrTail = "";
+    this._closing = false;
     this._closed = false;
     this._syncTimer = null;
   }
 
-  _syncNow() {
+  _syncNow(persist = false) {
     if (!this.publishState) return;
     if (this._syncTimer) {
       clearTimeout(this._syncTimer);
       this._syncTimer = null;
     }
-    upsertSessionState(this.getLiveSnapshot());
+    upsertSessionState(this.getLiveSnapshot(), { persist });
   }
 
   _syncThrottled() {
     if (!this.publishState || this._syncTimer) return;
     this._syncTimer = setTimeout(() => {
       this._syncTimer = null;
-      upsertSessionState(this.getLiveSnapshot());
-    }, 250);
+      upsertSessionState(this.getLiveSnapshot(), { persist: false });
+    }, 200);
     this._syncTimer.unref?.();
   }
 
@@ -194,11 +193,13 @@ export class PiRpcSession {
     });
 
     this._child.stdout.on("data", (chunk) => this._onStdoutData(chunk));
-    this._child.stderr.on("data", () => {});
+    this._child.stderr.on("data", (chunk) => {
+      this._stderrTail = (this._stderrTail + chunk.toString("utf8")).slice(-2000);
+    });
     this._child.on("error", (err) => {
       this.state = "error";
       this.lastError = err.message;
-      this._syncNow();
+      this._syncNow(true);
       this._rejectAllPending(err);
       this._notifySettleWaiters();
     });
@@ -206,10 +207,13 @@ export class PiRpcSession {
       this._closed = true;
       if (this.state !== "error") this.state = "exited";
       this.currentTool = null;
-      this._syncNow();
-      this._rejectAllPending(
-        new Error(`Pi session "${this.sessionKey}" exited (code=${code}, signal=${signal})`)
-      );
+      const tail = this._stderrTail.trim();
+      const exitMsg = `Pi session "${this.sessionKey}" exited (code=${code}, signal=${signal})${tail ? `: ${tail}` : ""}`;
+      if (!this._closing && code && code !== 0 && !this.lastError) {
+        this.lastError = exitMsg;
+      }
+      this._syncNow(true);
+      this._rejectAllPending(new Error(exitMsg));
       this._notifySettleWaiters();
     });
 
@@ -221,7 +225,7 @@ export class PiRpcSession {
     if (stateRes?.thinkingLevel) {
       this.thinking = stateRes.thinkingLevel;
     }
-    this._syncNow();
+    this._syncNow(true);
     return stateRes;
   }
 
@@ -349,14 +353,11 @@ export class PiRpcSession {
       case "agent_start":
         this.state = "working";
         this.streamingText = "";
-        this.streamingThinking = "";
-        this.thinkingStartedAt = 0;
-        this.thinkingDurationMs = 0;
         this.lastError = null;
         this._timeline = [];
         this._activeThinkingItem = null;
         this._activeTextItem = null;
-        this._syncNow();
+        this._syncNow(false);
         break;
       case "turn_start":
         this.turnCount += 1;
@@ -478,7 +479,7 @@ export class PiRpcSession {
         }
         this.streamingText = "";
         this._timeline = [];
-        this._syncNow();
+        this._syncNow(true);
         this._notifySettleWaiters();
         break;
       }
@@ -546,14 +547,14 @@ export class PiRpcSession {
       const data = await this.sendCommand("prompt", { message });
       if (data?.disposition === "handled") {
         this.state = "idle";
-        this._syncNow();
+        this._syncNow(true);
         this._notifySettleWaiters();
       }
       return data;
     } catch (err) {
       this.state = "idle";
       this.lastError = err.message;
-      this._syncNow();
+      this._syncNow(true);
       this._notifySettleWaiters();
       throw err;
     }
@@ -565,7 +566,7 @@ export class PiRpcSession {
     if (this.state === "working") {
       this.state = "aborted";
       this.currentTool = null;
-      this._syncNow();
+      this._syncNow(true);
       this._notifySettleWaiters();
     }
     return res;
@@ -580,14 +581,14 @@ export class PiRpcSession {
     const modelId = modelSpec.slice(slash + 1);
     const data = await this.sendCommand("set_model", { provider, modelId });
     this.model = `${provider}/${modelId}`;
-    this._syncNow();
+    this._syncNow(true);
     return data;
   }
 
   async setThinking(level) {
     const data = await this.sendCommand("set_thinking_level", { level });
     this.thinking = level;
-    this._syncNow();
+    this._syncNow(true);
     return data;
   }
 
@@ -626,6 +627,7 @@ export class PiRpcSession {
 
   async close() {
     if (this._closed || !this._child) return;
+    this._closing = true;
     const child = this._child;
     const exitP = new Promise((r) => child.once("exit", r));
     try { child.stdin.end(); } catch {}
@@ -637,7 +639,7 @@ export class PiRpcSession {
     if (!this._closed) {
       try { child.kill("SIGKILL"); } catch {}
     }
-    this._syncNow();
+    this._syncNow(true);
   }
 
   _compactRecentSteps(limit = 10) {

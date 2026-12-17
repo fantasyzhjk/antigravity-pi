@@ -1,14 +1,23 @@
 import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { atomicWriteFile, resolveConfigPath } from "./state-store.mjs";
 
 export const VALID_THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 export const VALID_ACCESS = ["read-only", "workspace-write", "no-tools"];
+export const MODE_TO_ACCESS = {
+  execute: "workspace-write",
+  review: "read-only",
+  chat: "no-tools",
+};
+export const ACCESS_TO_MODE = {
+  "workspace-write": "execute",
+  "read-only": "review",
+  "no-tools": "chat",
+};
 
 export const DEFAULT_SETTINGS = {
-  defaultModel: "openai-codex/gpt-6.2-sol",
+  defaultModel: "",
   defaultThinking: "high",
-  defaultAccess: "read-only",
+  defaultAccess: "workspace-write",
   proxyEnabled: false,
   proxyUrl: "",
   noProxy: "localhost,127.0.0.1,::1",
@@ -17,19 +26,13 @@ export const DEFAULT_SETTINGS = {
 };
 
 export function getSettingsPath() {
-  if (process.env.ANTIGRAVITY_PI_SETTINGS_PATH?.trim()) {
-    return path.resolve(process.env.ANTIGRAVITY_PI_SETTINGS_PATH.trim());
-  }
-  return path.join(os.homedir(), ".gemini", "config", "antigravity-pi-settings.json");
+  return resolveConfigPath("ANTIGRAVITY_PI_SETTINGS_PATH", "antigravity-pi-settings.json");
 }
 
 export function sanitizeSettings(raw = {}) {
   const merged = { ...DEFAULT_SETTINGS, ...(raw && typeof raw === "object" ? raw : {}) };
   return {
-    defaultModel:
-      typeof merged.defaultModel === "string" && merged.defaultModel.trim()
-        ? merged.defaultModel.trim()
-        : DEFAULT_SETTINGS.defaultModel,
+    defaultModel: typeof merged.defaultModel === "string" ? merged.defaultModel.trim() : "",
     defaultThinking: VALID_THINKING.includes(merged.defaultThinking)
       ? merged.defaultThinking
       : DEFAULT_SETTINGS.defaultThinking,
@@ -63,16 +66,7 @@ export function loadSettings() {
 export function saveSettings(patch = {}) {
   const current = loadSettings();
   const next = sanitizeSettings({ ...current, ...patch });
-  const filePath = getSettingsPath();
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-  try {
-    fs.renameSync(tmpPath, filePath);
-  } catch {
-    fs.copyFileSync(tmpPath, filePath);
-    try { fs.rmSync(tmpPath, { force: true }); } catch {}
-  }
+  atomicWriteFile(getSettingsPath(), `${JSON.stringify(next, null, 2)}\n`);
   return next;
 }
 

@@ -9,4 +9,4 @@ When the user sends bare `/pi` (with no task):
 - Run `node "$HOME/.gemini/config/plugins/antigravity-pi/src/cli.mjs" config` to display the active default model, thinking level, access mode, and proxy status, and attach the console link `[Pi 控制台](sidecar://antigravity-pi/pi-console/)`.
 
 When the user sends `/pi <task>` (or asks Pi to review / implement / debug):
-- Read `<USER_HOME>/.gemini/config/plugins/antigravity-pi/skills/pi/SKILL.md` and run Pi via `run_command` calling `cli.mjs` (zero MCP, automatic Antigravity background task & wakeup, live Pi Console UI).
+- Read `$HOME/.gemini/config/plugins/antigravity-pi/skills/pi/SKILL.md` and run Pi via `run_command` calling `cli.mjs` (zero MCP, automatic Antigravity background task & wakeup, live Pi Console UI).

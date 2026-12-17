@@ -5,6 +5,10 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import {
+  ACCESS_TO_MODE,
+  MODE_TO_ACCESS,
+  VALID_ACCESS,
+  VALID_THINKING,
   loadSettings,
   saveSettings,
   getSettingsPath,
@@ -12,6 +16,9 @@ import {
 } from "../../src/settings.mjs";
 import {
   readState,
+  onStateChange,
+  getSessionState,
+  flushStateSync,
   clearInactiveSessions,
   deleteSessionHistory,
   getRuntimePath,
@@ -26,15 +33,60 @@ const HTML_PATH = path.join(__dirname, "index.html");
 const BIND_HOST = "127.0.0.1";
 const PORT =
   parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || "", 10) || 8096;
-const IDLE_REAP_MS = 15 * 60 * 1000;
+const IDLE_REAP_MS =
+  parseInt(process.env.ANTIGRAVITY_PI_IDLE_REAP_MS || "", 10) || 15 * 60 * 1000;
+const RUN_TIMEOUT_SEC =
+  parseInt(process.env.ANTIGRAVITY_PI_RUN_TIMEOUT_SEC || "", 10) || 3600;
+const SSE_COALESCE_MS = 100;
+const SSE_KEEPALIVE_MS = 25 * 1000;
 
-const MODE_TO_ACCESS = {
-  review: "read-only",
-  execute: "workspace-write",
-  chat: "no-tools",
-};
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function samePath(a, b) {
+  if (!a || !b) return false;
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
 
 const warmSessions = new Map(); // sessionKey -> { sess: PiRpcSession, lastUsedAt: number }
+const sseClients = new Set(); // Set<http.ServerResponse>
+let sseBroadcastTimer = null;
+let ssePendingUpdatedAt = 0;
+
+function flushSseBroadcast() {
+  sseBroadcastTimer = null;
+  if (sseClients.size === 0) return;
+  const payload = `event: state\ndata: ${JSON.stringify({ updatedAt: ssePendingUpdatedAt || Date.now() })}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payload);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+onStateChange((updatedAt) => {
+  ssePendingUpdatedAt = Math.max(ssePendingUpdatedAt, updatedAt || Date.now());
+  if (sseClients.size === 0 || sseBroadcastTimer) return;
+  sseBroadcastTimer = setTimeout(flushSseBroadcast, SSE_COALESCE_MS);
+  sseBroadcastTimer.unref?.();
+});
+
+const sseKeepaliveTimer = setInterval(() => {
+  for (const client of sseClients) {
+    try {
+      client.write(": keepalive\n\n");
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}, SSE_KEEPALIVE_MS);
+sseKeepaliveTimer.unref?.();
 
 function normalizeKey(raw) {
   return (
@@ -96,26 +148,59 @@ function readJsonBody(req) {
   });
 }
 
+function getMergedSessions({ conv = "", live = false } = {}) {
+  const stored = readState();
+  const merged = new Map();
+  let maxUpdated = stored.updatedAt || 0;
+  for (const [k, s] of Object.entries(stored.sessions)) {
+    if (belongsToConv(s, conv)) merged.set(k, s);
+  }
+  for (const [k, entry] of warmSessions.entries()) {
+    const data = live ? entry.sess.getLiveSnapshot() : entry.sess.getSummary();
+    if (!belongsToConv(data, conv)) continue;
+    const ts = Math.max(
+      entry.lastUsedAt,
+      entry.sess.turnStartedAt || 0,
+      stored.sessions[k]?.updatedAt || 0
+    );
+    merged.set(k, { ...data, updatedAt: ts });
+    if (ts > maxUpdated) maxUpdated = ts;
+  }
+  const sessions = [...merged.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return { updatedAt: maxUpdated || Date.now(), sessions };
+}
+
 async function handleApiRun(body) {
   const message = String(body.message || "").trim();
-  if (!message) throw new Error("message is required");
+  if (!message) throw new HttpError(400, "message is required");
 
   const key = resolveScopedKey(body.session, body.conversationId);
   const settings = loadSettings();
   const desiredAccess = body.mode ? MODE_TO_ACCESS[body.mode] : null;
   if (body.mode && !desiredAccess) {
-    throw new Error(`Invalid mode "${body.mode}". Use review, execute, or chat.`);
+    throw new HttpError(400, `Invalid mode "${body.mode}". Use execute, review, or chat.`);
   }
 
   const started = Date.now();
   const entry = warmSessions.get(key);
   let sess = entry?.sess || null;
 
+  const prior = body.reset ? null : getSessionState(key);
+  const lockedAccess = !body.reset ? (sess?.access || prior?.access || null) : null;
+  if (lockedAccess && desiredAccess && lockedAccess !== desiredAccess) {
+    const lockedMode = ACCESS_TO_MODE[lockedAccess] || lockedAccess;
+    throw new HttpError(
+      409,
+      `Session "${key}" is locked to "${lockedAccess}" (mode: ${lockedMode}) and cannot switch to "${desiredAccess}" (mode: ${body.mode}). Omit --mode to keep "${lockedAccess}", pass --session <role> to open a separate "${desiredAccess}" session, or pass --reset to recreate.`
+    );
+  }
+  const effectiveAccess = lockedAccess || desiredAccess || settings.defaultAccess;
+
   const resolvedCwd = body.cwd
     ? path.resolve(String(body.cwd))
-    : sess?.cwd || process.cwd();
+    : sess?.cwd || prior?.cwd || process.cwd();
   if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
-    throw new Error(`Workspace directory does not exist: ${resolvedCwd}`);
+    throw new HttpError(400, `Workspace directory does not exist: ${resolvedCwd}`);
   }
 
   const needRestart =
@@ -123,8 +208,7 @@ async function handleApiRun(body) {
     !sess ||
     sess.state === "exited" ||
     sess.state === "error" ||
-    (desiredAccess && sess.access !== desiredAccess) ||
-    resolvedCwd !== sess.cwd;
+    !samePath(resolvedCwd, sess.cwd);
 
   let reused = false;
   if (needRestart) {
@@ -140,7 +224,7 @@ async function handleApiRun(body) {
       cwd: resolvedCwd,
       model: body.model || settings.defaultModel,
       thinking: body.thinking || settings.defaultThinking,
-      access: desiredAccess || settings.defaultAccess,
+      access: effectiveAccess,
       noExtensions: settings.noExtensions,
       settings,
       publishState: true,
@@ -160,7 +244,7 @@ async function handleApiRun(body) {
   }
 
   await sess.send(message, "prompt");
-  const wr = await sess.waitForSettled(3600);
+  const wr = await sess.waitForSettled(RUN_TIMEOUT_SEC);
   const curEntry = warmSessions.get(key);
   if (curEntry) curEntry.lastUsedAt = Date.now();
 
@@ -263,18 +347,23 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "GET" && pathname === "/api/events") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      res.flushHeaders?.();
+      sseClients.add(res);
+      const initialUpdatedAt = readState().updatedAt || Date.now();
+      res.write(`retry: 2000\nevent: state\ndata: ${JSON.stringify({ updatedAt: initialUpdatedAt })}\n\n`);
+      req.on("close", () => sseClients.delete(res));
+      return;
+    }
+
     if (req.method === "GET" && pathname === "/api/state") {
-      const disk = readState();
-      const merged = { ...disk.sessions };
-      let maxUpdated = disk.updatedAt || 0;
-      for (const [k, entry] of warmSessions.entries()) {
-        const snap = entry.sess.getLiveSnapshot();
-        const ts = Math.max(entry.lastUsedAt, snap.turnStartedAt || 0, disk.sessions[k]?.updatedAt || 0);
-        merged[k] = { ...snap, updatedAt: ts };
-        if (ts > maxUpdated) maxUpdated = ts;
-      }
-      const sessions = Object.values(merged).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      sendJson(res, 200, { updatedAt: maxUpdated || Date.now(), sessions });
+      sendJson(res, 200, getMergedSessions({ live: true }));
       return;
     }
 
@@ -292,18 +381,10 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && pathname === "/api/status") {
       const conv = url.searchParams.get("conversationId") || "";
-      const disk = readState();
-      const merged = new Map();
-      for (const s of Object.values(disk.sessions)) {
-        if (belongsToConv(s, conv)) merged.set(s.session, s);
-      }
-      for (const [k, entry] of warmSessions.entries()) {
-        const sum = entry.sess.getSummary();
-        if (belongsToConv(sum, conv)) merged.set(k, sum);
-      }
+      const { sessions } = getMergedSessions({ conv, live: false });
       sendJson(res, 200, {
         ok: true,
-        sessions: [...merged.values()].map((s) => ({
+        sessions: sessions.map((s) => ({
           session: s.session,
           state: s.state,
           model: s.model,
@@ -371,11 +452,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && pathname === "/api/settings") {
+      const settings = loadSettings();
       sendJson(res, 200, {
-        settings: loadSettings(),
+        settings,
+        validThinking: VALID_THINKING,
+        validAccess: VALID_ACCESS,
         settingsPath: getSettingsPath(),
         runtimePath: getRuntimePath(),
-        piCommand: resolvePiCommand().label,
+        piCommand: resolvePiCommand(settings.piBin).label,
       });
       return;
     }
@@ -393,7 +477,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && pathname === "/api/models") {
       const provider = url.searchParams.get("provider") || undefined;
       const filter = url.searchParams.get("filter") || undefined;
-      sendJson(res, 200, { ok: true, models: await listPiModels({ provider, filter }) });
+      const settings = loadSettings();
+      sendJson(res, 200, { ok: true, models: await listPiModels({ provider, filter, settings }) });
       return;
     }
 
@@ -405,7 +490,7 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 404, { error: "Not Found" });
   } catch (err) {
-    sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+    sendJson(res, err?.status || 500, { ok: false, error: err?.message || String(err) });
   }
 });
 
@@ -421,10 +506,20 @@ const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(reapTimer);
+  clearInterval(sseKeepaliveTimer);
+  if (sseBroadcastTimer) {
+    clearTimeout(sseBroadcastTimer);
+    sseBroadcastTimer = null;
+  }
+  for (const client of sseClients) {
+    try { client.end(); } catch {}
+  }
+  sseClients.clear();
   removeRuntimeInfo(process.pid);
   const all = [...warmSessions.values()];
   warmSessions.clear();
   await Promise.all(all.map((e) => e.sess.close().catch(() => {})));
+  flushStateSync();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1500).unref();
 };

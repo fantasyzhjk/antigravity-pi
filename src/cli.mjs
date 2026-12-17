@@ -2,33 +2,56 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { parseArgs as nodeParseArgs } from "node:util";
 import { readRuntimeInfo } from "./state-store.mjs";
 
-function parseArgs(argv) {
-  const out = { command: "run", reset: false, positional: [] };
-  const subcmds = new Set(["run", "config", "models", "status", "reset", "steer", "follow-up", "abort"]);
-  let start = 0;
-  if (argv.length > 0 && subcmds.has(argv[0])) {
-    out.command = argv[0];
-    start = 1;
+const SUBCMDS = new Set(["run", "config", "models", "status", "reset", "steer", "follow-up", "abort"]);
+
+function parseCliArgs(argv) {
+  const { values, positionals } = nodeParseArgs({
+    args: argv,
+    allowPositionals: true,
+    strict: true,
+    options: {
+      conversation: { type: "string" },
+      "conversation-id": { type: "string" },
+      session: { type: "string" },
+      cwd: { type: "string" },
+      mode: { type: "string" },
+      model: { type: "string" },
+      thinking: { type: "string" },
+      message: { type: "string", short: "m" },
+      "message-file": { type: "string", short: "f" },
+      stdin: { type: "boolean", default: false },
+      provider: { type: "string" },
+      filter: { type: "string" },
+      reset: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+  let command = "run";
+  let rest = positionals;
+  if (positionals.length > 0 && SUBCMDS.has(positionals[0])) {
+    command = positionals[0];
+    rest = positionals.slice(1);
   }
-  for (let i = start; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--conversation" || a === "--conversation-id") out.conversationId = argv[++i];
-    else if (a === "--session") out.session = argv[++i];
-    else if (a === "--cwd") out.cwd = argv[++i];
-    else if (a === "--mode") out.mode = argv[++i];
-    else if (a === "--model") out.model = argv[++i];
-    else if (a === "--thinking") out.thinking = argv[++i];
-    else if (a === "--message" || a === "-m") out.message = argv[++i];
-    else if (a === "--message-file" || a === "-f") out.messageFile = argv[++i];
-    else if (a === "--provider") out.provider = argv[++i];
-    else if (a === "--filter") out.filter = argv[++i];
-    else if (a === "--reset") out.reset = true;
-    else if (a === "--help" || a === "-h") out.help = true;
-    else if (!a.startsWith("-")) out.positional.push(a);
-  }
-  return out;
+  return {
+    command,
+    conversationId: values.conversation || values["conversation-id"],
+    session: values.session,
+    cwd: values.cwd,
+    mode: values.mode,
+    model: values.model,
+    thinking: values.thinking,
+    message: values.message,
+    messageFile: values["message-file"],
+    stdin: values.stdin,
+    provider: values.provider,
+    filter: values.filter,
+    reset: values.reset,
+    help: values.help,
+    positional: rest,
+  };
 }
 
 function getEndpoint() {
@@ -100,21 +123,35 @@ function requestSidecar(method, urlPath, bodyObj = null, { noTimeout = false } =
   });
 }
 
-function resolveMessage(args) {
-  let msg = args.message || "";
-  if (!msg && args.messageFile) {
-    msg = fs.readFileSync(path.resolve(args.messageFile), "utf8");
+function readStdin() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.on("data", (c) => chunks.push(c));
+    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    process.stdin.on("error", reject);
+  });
+}
+
+async function resolveMessage(args) {
+  if (args.message && args.message !== "-") {
+    return args.message.trim();
   }
-  return msg.trim();
+  if (args.messageFile) {
+    return fs.readFileSync(path.resolve(args.messageFile), "utf8").trim();
+  }
+  if (args.stdin || args.message === "-") {
+    return (await readStdin()).trim();
+  }
+  return "";
 }
 
 async function main() {
-  const args = parseArgs(process.argv.slice(2));
+  const args = parseCliArgs(process.argv.slice(2));
   if (args.help) {
     console.log(
       [
         "Usage (connects to warm Pi Console sidecar):",
-        "  node cli.mjs [run] --conversation <uuid> --cwd <dir> [--mode review|execute|chat] [--model <provider/id>] [--thinking <lvl>] [--session <suffix>] [--reset] (--message <text> | --message-file <path>)",
+        "  node cli.mjs [run] --conversation <uuid> --cwd <dir> [--mode execute|review|chat] [--model <provider/id>] [--thinking <lvl>] [--session <suffix>] [--reset] (--message <text> | --stdin | --message-file <path>)",
         "  node cli.mjs config",
         "  node cli.mjs models [--provider <p>] [--filter <text>]",
         "  node cli.mjs status --conversation <uuid>",
@@ -170,9 +207,9 @@ async function main() {
   }
 
   if (args.command === "steer" || args.command === "follow-up") {
-    const message = resolveMessage(args);
+    const message = await resolveMessage(args);
     if (!message) {
-      console.error(`Error: --message or --message-file is required for ${args.command}.`);
+      console.error(`Error: --message, --stdin, or --message-file is required for ${args.command}.`);
       process.exit(2);
     }
     const res = await requestSidecar("POST", `/api/${args.command}`, {
@@ -185,9 +222,9 @@ async function main() {
   }
 
   // Default: run
-  const message = resolveMessage(args);
+  const message = await resolveMessage(args);
   if (!message) {
-    console.error("Error: --message or --message-file is required.");
+    console.error("Error: --message, --stdin, or --message-file is required.");
     process.exit(2);
   }
 
