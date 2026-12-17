@@ -30,8 +30,7 @@ import {
 import { resolvePiCommand } from "../../src/pi-launcher.mjs";
 import {
   PiRpcSession,
-  extractCompactStats,
-  mapAgentMessagesToUi,
+  loadSessionHistoryFromFile,
 } from "../../src/rpc-session.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -61,9 +60,10 @@ function samePath(a, b) {
 }
 
 const warmSessions = new Map(); // sessionKey -> { sess: PiRpcSession, lastUsedAt: number }
-const historyCache = new Map(); // sessionKey -> { updatedAt: number, session: object }
+const historyCache = new Map(); // sessionKey -> { updatedAt: number, fileMtimeMs: number, fileSize: number, session: object }
 let utilitySess = null;
 let utilityLastUsedAt = 0;
+let utilityBusy = 0;
 let utilityQueue = Promise.resolve();
 const sseClients = new Set(); // Set<http.ServerResponse>
 let sseBroadcastTimer = null;
@@ -177,33 +177,57 @@ function computeSupportedThinking(model) {
   return [...VALID_THINKING];
 }
 
-async function closeUtilitySession() {
+async function closeUtilitySessionNow() {
   const s = utilitySess;
   utilitySess = null;
   if (s) await s.close().catch(() => {});
 }
 
+function closeUtilitySession() {
+  const next = utilityQueue.then(closeUtilitySessionNow, closeUtilitySessionNow);
+  utilityQueue = next.catch(() => {});
+  return next;
+}
+
 function runWithUtility(fn) {
   const run = async () => {
-    if (!utilitySess || utilitySess.state === "exited" || utilitySess.state === "error") {
-      utilitySess = new PiRpcSession({
-        sessionKey: "console-utility",
-        cwd: os.homedir(),
-        model: "",
-        thinking: "",
-        access: "no-tools",
-        noExtensions: true,
-        publishState: false,
-        persistSession: false,
-        settings: loadSettings(),
-      });
-      await utilitySess.start();
-    }
-    utilityLastUsedAt = Date.now();
+    utilityBusy += 1;
     try {
-      return await fn(utilitySess);
-    } finally {
+      if (!utilitySess || utilitySess.state !== "idle") {
+        await closeUtilitySessionNow();
+        const fresh = new PiRpcSession({
+          sessionKey: "console-utility",
+          cwd: os.homedir(),
+          model: "",
+          thinking: "",
+          access: "no-tools",
+          noExtensions: true,
+          publishState: false,
+          persistSession: false,
+          settings: loadSettings(),
+        });
+        utilitySess = fresh;
+        try {
+          await fresh.start();
+        } catch (err) {
+          if (utilitySess === fresh) utilitySess = null;
+          await fresh.close().catch(() => {});
+          throw err;
+        }
+      }
       utilityLastUsedAt = Date.now();
+      try {
+        return await fn(utilitySess);
+      } catch (err) {
+        if (utilitySess && utilitySess.state !== "idle") {
+          await closeUtilitySessionNow();
+        }
+        throw err;
+      } finally {
+        utilityLastUsedAt = Date.now();
+      }
+    } finally {
+      utilityBusy -= 1;
     }
   };
   const next = utilityQueue.then(run, run);
@@ -228,36 +252,44 @@ async function loadSessionDetail(key) {
   const meta = getSessionState(key);
   if (!meta) throw new HttpError(404, `Session "${key}" not found.`);
 
-  const cached = historyCache.get(key);
-  if (cached && cached.updatedAt >= (meta.updatedAt || 0)) {
-    return { ...meta, ...cached.session };
-  }
-
   const sessionFile =
     meta.sessionFile && fs.existsSync(meta.sessionFile) ? meta.sessionFile : findSessionFile(key);
   if (!sessionFile) {
     return { ...meta, messages: [], liveTimeline: [] };
   }
 
-  const loaded = await runWithUtility(async (util) => {
-    const sw = await util.sendCommand("switch_session", { sessionPath: sessionFile }, 15000);
-    if (sw?.cancelled) {
-      return { messages: [], stats: meta.stats || null, turnCount: meta.turnCount, toolCallCount: meta.toolCallCount };
-    }
-    const [msgRes, statsRes] = await Promise.all([
-      util.sendCommand("get_messages", {}, 15000).catch(() => ({ messages: [] })),
-      util.sendCommand("get_session_stats", {}, 10000).catch(() => null),
-    ]);
-    const mapped = mapAgentMessagesToUi(msgRes?.messages);
-    const stats = extractCompactStats(statsRes) || meta.stats || null;
-    return {
-      messages: mapped.messages,
-      turnCount: mapped.turnCount || meta.turnCount || 0,
-      userTurns: mapped.messages.filter((m) => m.role === "user").length,
-      toolCallCount: mapped.toolCallCount || meta.toolCallCount || 0,
-      stats,
-    };
-  });
+  let fileStat = null;
+  try {
+    fileStat = await fs.promises.stat(sessionFile);
+  } catch {
+    return { ...meta, messages: [], liveTimeline: [] };
+  }
+
+  const cached = historyCache.get(key);
+  if (
+    cached &&
+    cached.updatedAt >= (meta.updatedAt || 0) &&
+    cached.fileMtimeMs === fileStat.mtimeMs &&
+    cached.fileSize === fileStat.size
+  ) {
+    return { ...meta, ...cached.session };
+  }
+
+  const parsed = await loadSessionHistoryFromFile(sessionFile);
+  const mergedStats =
+    parsed.stats || meta.stats
+      ? {
+          ...(meta.stats || {}),
+          ...(parsed.stats || {}),
+        }
+      : null;
+  const loaded = {
+    messages: parsed.messages,
+    turnCount: parsed.turnCount || meta.turnCount || 0,
+    userTurns: parsed.userTurns || meta.userTurns || 0,
+    toolCallCount: parsed.toolCallCount || meta.toolCallCount || 0,
+    stats: mergedStats,
+  };
 
   if (sessionFile !== meta.sessionFile || JSON.stringify(loaded.stats) !== JSON.stringify(meta.stats || null)) {
     upsertSessionState(
@@ -278,11 +310,17 @@ async function loadSessionDetail(key) {
     sessionFile,
     stats: loaded.stats,
     turnCount: loaded.turnCount,
+    userTurns: loaded.userTurns,
     toolCallCount: loaded.toolCallCount,
     messages: loaded.messages,
     liveTimeline: [],
   };
-  setHistoryCache(key, { updatedAt: latestMeta.updatedAt || 0, session: detail });
+  setHistoryCache(key, {
+    updatedAt: latestMeta.updatedAt || 0,
+    fileMtimeMs: fileStat.mtimeMs,
+    fileSize: fileStat.size,
+    session: detail,
+  });
   return detail;
 }
 
@@ -512,7 +550,7 @@ const reapTimer = setInterval(async () => {
       await entry.sess.close().catch(() => {});
     }
   }
-  if (utilitySess && now - utilityLastUsedAt > UTILITY_IDLE_REAP_MS) {
+  if (utilitySess && utilityBusy === 0 && now - utilityLastUsedAt > UTILITY_IDLE_REAP_MS) {
     await closeUtilitySession();
   }
 }, 60 * 1000);
@@ -727,7 +765,7 @@ const shutdown = async () => {
   warmSessions.clear();
   await Promise.all([
     ...all.map((e) => e.sess.close().catch(() => {})),
-    closeUtilitySession(),
+    closeUtilitySessionNow(),
   ]);
   flushStateSync();
   server.close(() => process.exit(0));

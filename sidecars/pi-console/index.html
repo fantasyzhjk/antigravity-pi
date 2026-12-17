@@ -747,6 +747,7 @@
     const modelsById = new Map();
     const detailCache = new Map(); // sessionKey -> { updatedAt, data }
     const detailLoading = new Set();
+    const detailErrors = new Map(); // sessionKey -> { updatedAt, message }
     const HOST_CONV_ID = (new URLSearchParams(window.location.search).get("conversationId") || "").trim().toLowerCase();
     let selectedThinking = "high";
     let lastStateStamp = -1;
@@ -1348,23 +1349,42 @@
       return parts.join(" · ");
     }
 
-    async function ensureSessionDetail(summary) {
+    async function ensureSessionDetail(summary, { force = false } = {}) {
       const key = summary?.session;
       const targetTs = summary?.updatedAt || 0;
       if (!key || detailLoading.has(key)) return;
       const cached = detailCache.get(key);
-      if (cached && cached.updatedAt === targetTs) return;
+      if (!force && cached && cached.updatedAt === targetTs) return;
+      const prevErr = detailErrors.get(key);
+      if (!force && prevErr && prevErr.updatedAt === targetTs) return;
+
       detailLoading.add(key);
+      if (force) detailErrors.delete(key);
+
+      const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = setTimeout(() => ac?.abort(), 15000);
       try {
-        const res = await fetch(`/api/session?key=${encodeURIComponent(key)}`).then((r) => r.json());
-        if (res.ok && res.session) {
+        const resp = await fetch(`/api/session?key=${encodeURIComponent(key)}`, {
+          signal: ac?.signal,
+        });
+        const res = await resp.json().catch(() => ({}));
+        if (resp.ok && res.ok && res.session) {
+          detailErrors.delete(key);
           detailCache.set(key, { updatedAt: targetTs, data: res.session });
-          detailLoading.delete(key);
-          renderMonitor();
-          return;
+        } else {
+          detailErrors.set(key, {
+            updatedAt: targetTs,
+            message: res?.error || `HTTP ${resp.status}`,
+          });
         }
-      } catch {}
-      detailLoading.delete(key);
+      } catch (err) {
+        const msg = err?.name === "AbortError" ? "请求超时 (15s)" : (err?.message || "网络异常");
+        detailErrors.set(key, { updatedAt: targetTs, message: msg });
+      } finally {
+        clearTimeout(timer);
+        detailLoading.delete(key);
+        renderMonitor();
+      }
     }
 
     function renderMonitor() {
@@ -1468,6 +1488,36 @@
       const prevScrollTop = scrollArea.scrollTop;
 
       if (!cachedEntry && (summary.turnCount || 0) > 0) {
+        const loadErr = detailErrors.get(summary.session);
+        if (loadErr && !detailLoading.has(summary.session)) {
+          const errKey = `__error__:${summary.session}:${loadErr.updatedAt}:${loadErr.message}`;
+          if (renderedHistoryKey !== errKey) {
+            renderedHistoryKey = errKey;
+            renderedLiveKey = "";
+            historyContainer.innerHTML = "";
+            const box = document.createElement("div");
+            box.className = "empty";
+            const title = document.createElement("strong");
+            title.textContent = "加载会话历史失败";
+            const msg = document.createElement("div");
+            msg.style.marginBottom = "10px";
+            msg.textContent = loadErr.message || "未知错误";
+            const retryBtn = document.createElement("button");
+            retryBtn.type = "button";
+            retryBtn.className = "secondary";
+            retryBtn.textContent = "重试加载";
+            retryBtn.onclick = () => {
+              detailErrors.delete(summary.session);
+              renderedHistoryKey = "";
+              void ensureSessionDetail(summary, { force: true });
+              renderMonitor();
+            };
+            box.append(title, msg, retryBtn);
+            historyContainer.appendChild(box);
+            liveContainer.innerHTML = "";
+          }
+          return;
+        }
         if (renderedHistoryKey !== `__loading__:${summary.session}`) {
           renderedHistoryKey = `__loading__:${summary.session}`;
           renderedLiveKey = "";
@@ -1674,12 +1724,14 @@
     document.getElementById("sessionSelect").onchange = (e) => {
       selectedSessionKey = e.target.value;
       autoFollow = true;
+      detailErrors.clear();
       renderMonitor();
     };
 
     document.getElementById("clearHistoryBtn").onclick = async () => {
       await fetch("/api/state/clear", { method: "POST" });
       detailCache.clear();
+      detailErrors.clear();
       lastStateStamp = -1;
       await pollState();
     };
