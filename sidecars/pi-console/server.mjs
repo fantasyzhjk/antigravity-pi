@@ -35,6 +35,14 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HTML_PATH = path.join(__dirname, "index.html");
+const VENDOR_DIR = path.join(__dirname, "vendor");
+const VENDOR_FILES = new Set([
+  "marked.umd.js",
+  "purify.min.js",
+  "highlight.min.js",
+  "diff.min.js",
+  "morphdom-umd.min.js",
+]);
 const BIND_HOST = "127.0.0.1";
 const PORT =
   parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || "", 10) || 8096;
@@ -578,6 +586,18 @@ const server = http.createServer(async (req, res) => {
       });
       res.end(fs.readFileSync(HTML_PATH, "utf8"));
       return;
+    }
+
+    if (req.method === "GET" && pathname.startsWith("/vendor/")) {
+      const file = pathname.slice("/vendor/".length);
+      if (VENDOR_FILES.has(file)) {
+        res.writeHead(200, {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "public, max-age=86400",
+        });
+        res.end(fs.readFileSync(path.join(VENDOR_DIR, file)));
+        return;
+      }
     }
 
     if (req.method === "GET" && pathname === "/api/health") {

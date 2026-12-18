@@ -427,10 +427,27 @@
       border-radius: 5px;
     }
     .diff-line { padding: 0 6px; white-space: pre-wrap; word-break: break-word; }
+    .diff-ctx { color: var(--pi-muted); }
     .diff-del { background: rgba(239, 68, 68, 0.14); color: #fca5a5; }
     .diff-add { background: rgba(34, 197, 94, 0.14); color: #86efac; }
     :root[data-theme="light"] .diff-del { color: #b91c1c; }
     :root[data-theme="light"] .diff-add { color: #15803d; }
+
+    /* Highlight.js syntax colors (adaptive dark/light) */
+    .hljs-comment, .hljs-quote { color: #7f8799; font-style: italic; }
+    .hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-section, .hljs-link { color: #c792ea; }
+    .hljs-string, .hljs-regexp, .hljs-addition, .hljs-attribute, .hljs-meta .hljs-string { color: #a5e075; }
+    .hljs-number, .hljs-symbol, .hljs-bullet, .hljs-variable, .hljs-template-variable { color: #f78c6c; }
+    .hljs-title, .hljs-title.function_, .hljs-title.class_, .hljs-built_in, .hljs-type { color: #82aaff; }
+    .hljs-attr, .hljs-property, .hljs-params { color: #ffcb6b; }
+    .hljs-deletion { color: #ff6b6b; }
+    :root[data-theme="light"] .hljs-comment, :root[data-theme="light"] .hljs-quote { color: #6a737d; }
+    :root[data-theme="light"] .hljs-keyword, :root[data-theme="light"] .hljs-selector-tag, :root[data-theme="light"] .hljs-literal { color: #8b5cf6; }
+    :root[data-theme="light"] .hljs-string, :root[data-theme="light"] .hljs-regexp, :root[data-theme="light"] .hljs-addition { color: #15803d; }
+    :root[data-theme="light"] .hljs-number, :root[data-theme="light"] .hljs-symbol, :root[data-theme="light"] .hljs-variable { color: #c2410c; }
+    :root[data-theme="light"] .hljs-title, :root[data-theme="light"] .hljs-title.function_, :root[data-theme="light"] .hljs-built_in, :root[data-theme="light"] .hljs-type { color: #2563eb; }
+    :root[data-theme="light"] .hljs-attr, :root[data-theme="light"] .hljs-property { color: #b45309; }
+    :root[data-theme="light"] .hljs-deletion { color: #dc2626; }
 
     /* Rendered Markdown Typography */
     .md {
@@ -741,6 +758,11 @@
     </div>
   </div>
 
+  <script src="/vendor/marked.umd.js"></script>
+  <script src="/vendor/purify.min.js"></script>
+  <script src="/vendor/highlight.min.js"></script>
+  <script src="/vendor/diff.min.js"></script>
+  <script src="/vendor/morphdom-umd.min.js"></script>
   <script>
     let thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     let defaultThinkingLevels = [...thinkingLevels];
@@ -770,6 +792,7 @@
     const jumpBottomBtn = document.getElementById("jumpBottomBtn");
     let renderedHistoryKey = "";
     let renderedLiveKey = "";
+    let renderedSelectKey = "";
     let deferredLiveRender = false;
 
     // Track whether user stays near bottom (smart auto-scroll)
@@ -876,7 +899,7 @@
       };
     });
 
-    // XSS-safe zero-dependency Markdown renderer
+    // Markdown renderer powered by vendored marked + DOMPurify (offline, zero-install)
     function escHtml(str) {
       return String(str || "")
         .replace(/&/g, "&amp;")
@@ -885,142 +908,58 @@
         .replace(/"/g, "&quot;");
     }
 
-    function renderInline(raw) {
-      const codeSlots = [];
-      let s = escHtml(raw).replace(/`([^`\n]+)`/g, (_, code) => {
-        const idx = codeSlots.push(`<code>${code}</code>`) - 1;
-        return `\u0000CODE${idx}\u0000`;
+    const SAFE_LINK_RE = /^(?:https?|file):\/\//i;
+    const mdParser = (() => {
+      if (!window.marked || typeof window.marked.Marked !== "function") return null;
+      const baseRenderer = new window.marked.Renderer();
+      const parser = new window.marked.Marked({ gfm: true, breaks: true });
+      parser.use({
+        renderer: {
+          code({ text, lang }) {
+            const rawLang = (lang || "").trim().split(/\s+/)[0] || "";
+            const safeLang = escHtml(rawLang);
+            let highlighted = escHtml(text);
+            if (window.hljs && rawLang && window.hljs.getLanguage(rawLang)) {
+              try {
+                highlighted = window.hljs.highlight(text, { language: rawLang, ignoreIllegals: true }).value;
+              } catch {}
+            }
+            return `<div class="code-wrap"><div class="code-head"><span>${safeLang || "code"}</span><button class="mini-btn" type="button" data-copy-code>复制</button></div><pre><code class="hljs">${highlighted}</code></pre></div>`;
+          },
+          table(token) {
+            return `<div class="table-wrap">${baseRenderer.table.call(this, token)}</div>`;
+          },
+          link({ href, tokens }) {
+            const label = this.parser.parseInline(tokens);
+            if (!href || !SAFE_LINK_RE.test(href.trim())) return label;
+            return `<a href="${escHtml(href.trim())}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+          },
+          checkbox({ checked }) {
+            return `<span class="task-box${checked ? " checked" : ""}">${checked ? "☑" : "☐"}</span>`;
+          },
+          listitem(token) {
+            const body = this.parser.parse(token.tokens, !!token.loose);
+            return `<li${token.task ? ' class="task-item"' : ""}>${body}</li>\n`;
+          },
+          html({ text }) {
+            return escHtml(text);
+          },
+        },
       });
-      s = s.replace(/\[([^\]]+)\]\(((?:https?|file):\/\/[^)\s]+)\)/g, (_, label, url) => {
-        const idx = codeSlots.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`) - 1;
-        return `\u0000CODE${idx}\u0000`;
-      });
-      s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-      s = s.replace(/(^|[\s(（])\*([^*\n]+)\*(?=[\s).,。，；：!?]|$)/g, "$1<em>$2</em>");
-      s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
-      s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSlots[Number(i)]);
-      return s;
-    }
+      return parser;
+    })();
+
+    const PURIFY_OPTS = {
+      ADD_ATTR: ["target", "rel", "data-copy-code"],
+      ALLOWED_URI_REGEXP: SAFE_LINK_RE,
+    };
 
     function renderMarkdown(text) {
-      const src = String(text || "").replace(/\r\n/g, "\n");
-      const lines = src.split("\n");
-      const out = [];
-      let i = 0;
-
-      while (i < lines.length) {
-        const line = lines[i];
-
-        // Fenced code block
-        const fence = line.match(/^```(.*)$/);
-        if (fence) {
-          const lang = escHtml((fence[1] || "").trim().split(/\s+/)[0] || "");
-          const codeLines = [];
-          i++;
-          while (i < lines.length && !lines[i].startsWith("```")) {
-            codeLines.push(lines[i]);
-            i++;
-          }
-          if (i < lines.length) i++;
-          out.push(
-            `<div class="code-wrap"><div class="code-head"><span>${lang || "code"}</span><button class="mini-btn" type="button" data-copy-code>复制</button></div><pre><code>${escHtml(codeLines.join("\n"))}</code></pre></div>`
-          );
-          continue;
-        }
-
-        // Blank line
-        if (!line.trim()) { i++; continue; }
-
-        // Horizontal rule
-        if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
-          out.push("<hr />");
-          i++;
-          continue;
-        }
-
-        // Heading
-        const h = line.match(/^(#{1,4})\s+(.+)$/);
-        if (h) {
-          const lvl = h[1].length;
-          out.push(`<h${lvl}>${renderInline(h[2].trim())}</h${lvl}>`);
-          i++;
-          continue;
-        }
-
-        // Table
-        if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-          const parseRow = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
-          const headers = parseRow(line);
-          i += 2;
-          const rows = [];
-          while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
-            rows.push(parseRow(lines[i]));
-            i++;
-          }
-          const thead = `<thead><tr>${headers.map((c) => `<th>${renderInline(c)}</th>`).join("")}</tr></thead>`;
-          const tbody = `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`).join("")}</tbody>`;
-          out.push(`<div class="table-wrap"><table>${thead}${tbody}</table></div>`);
-          continue;
-        }
-
-        // Blockquote
-        if (line.startsWith(">")) {
-          const qLines = [];
-          while (i < lines.length && lines[i].startsWith(">")) {
-            qLines.push(lines[i].replace(/^>\s?/, ""));
-            i++;
-          }
-          out.push(`<blockquote>${qLines.map((l) => renderInline(l)).join("<br />")}</blockquote>`);
-          continue;
-        }
-
-        // Unordered list (with optional task list checkboxes)
-        if (/^\s*[-*+]\s+/.test(line)) {
-          const items = [];
-          while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-            const rawItem = lines[i].replace(/^\s*[-*+]\s+/, "");
-            const task = rawItem.match(/^\[( |x|X)\]\s+(.*)$/);
-            if (task) {
-              const checked = task[1].toLowerCase() === "x";
-              items.push(`<li class="task-item"><span class="task-box${checked ? " checked" : ""}">${checked ? "☑" : "☐"}</span>${renderInline(task[2])}</li>`);
-            } else {
-              items.push(`<li>${renderInline(rawItem)}</li>`);
-            }
-            i++;
-          }
-          out.push(`<ul>${items.join("")}</ul>`);
-          continue;
-        }
-
-        // Ordered list
-        if (/^\s*\d+\.\s+/.test(line)) {
-          const items = [];
-          while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-            items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
-            i++;
-          }
-          out.push(`<ol>${items.map((it) => `<li>${renderInline(it)}</li>`).join("")}</ol>`);
-          continue;
-        }
-
-        // Paragraph
-        const pLines = [];
-        while (
-          i < lines.length &&
-          lines[i].trim() &&
-          !lines[i].startsWith("```") &&
-          !/^#{1,4}\s+/.test(lines[i]) &&
-          !lines[i].startsWith(">") &&
-          !/^\s*[-*+]\s+/.test(lines[i]) &&
-          !/^\s*\d+\.\s+/.test(lines[i]) &&
-          !/^\s*([-*_])\1{2,}\s*$/.test(lines[i])
-        ) {
-          pLines.push(lines[i]);
-          i++;
-        }
-        out.push(`<p>${pLines.map((l) => renderInline(l)).join("<br />")}</p>`);
-      }
-      return out.join("");
+      const src = String(text || "");
+      if (!src) return "";
+      if (!mdParser) return `<pre>${escHtml(src)}</pre>`;
+      const html = mdParser.parse(src);
+      return window.DOMPurify ? window.DOMPurify.sanitize(html, PURIFY_OPTS) : html;
     }
 
     // Tool row verb mapping (Antigravity style)
@@ -1095,20 +1034,38 @@
       const box = document.createElement("div");
       box.className = "diff-box";
       for (const p of pairs) {
-        if (typeof p.oldText === "string" && p.oldText) {
-          for (const ln of p.oldText.split("\n")) {
-            const d = document.createElement("div");
-            d.className = "diff-line diff-del";
-            d.textContent = `- ${ln}`;
-            box.appendChild(d);
+        const oldStr = typeof p.oldText === "string" ? p.oldText : "";
+        const newStr = typeof p.newText === "string" ? p.newText : "";
+        if (!oldStr && !newStr) continue;
+        if (window.Diff && typeof window.Diff.diffLines === "function") {
+          const parts = window.Diff.diffLines(oldStr, newStr);
+          for (const part of parts) {
+            const cls = part.removed ? "diff-del" : part.added ? "diff-add" : "diff-ctx";
+            const prefix = part.removed ? "- " : part.added ? "+ " : "  ";
+            const rawLines = part.value.replace(/\n$/, "").split("\n");
+            for (const ln of rawLines) {
+              const d = document.createElement("div");
+              d.className = `diff-line ${cls}`;
+              d.textContent = `${prefix}${ln}`;
+              box.appendChild(d);
+            }
           }
-        }
-        if (typeof p.newText === "string" && p.newText) {
-          for (const ln of p.newText.split("\n")) {
-            const d = document.createElement("div");
-            d.className = "diff-line diff-add";
-            d.textContent = `+ ${ln}`;
-            box.appendChild(d);
+        } else {
+          if (oldStr) {
+            for (const ln of oldStr.split("\n")) {
+              const d = document.createElement("div");
+              d.className = "diff-line diff-del";
+              d.textContent = `- ${ln}`;
+              box.appendChild(d);
+            }
+          }
+          if (newStr) {
+            for (const ln of newStr.split("\n")) {
+              const d = document.createElement("div");
+              d.className = "diff-line diff-add";
+              d.textContent = `+ ${ln}`;
+              box.appendChild(d);
+            }
           }
         }
       }
@@ -1118,6 +1075,7 @@
     function buildSingleToolItem(t, itemId) {
       const det = document.createElement("details");
       det.className = "tool-item";
+      det.dataset.morphKey = itemId;
       det.open = openDisclosures.has(itemId);
       det.addEventListener("toggle", () => {
         if (det.open) openDisclosures.add(itemId);
@@ -1231,6 +1189,7 @@
           tb.innerHTML = renderMarkdown(step.text || "Thinking...");
           const det = document.createElement("details");
           det.className = "agy-disclosure";
+          det.dataset.morphKey = discId;
           det.open = openDisclosures.has(discId);
           det.addEventListener("toggle", () => {
             if (det.open) openDisclosures.add(discId);
@@ -1284,6 +1243,7 @@
         const workedId = `${prefix}-worked`;
         const det = document.createElement("details");
         det.className = "agy-worked";
+        det.dataset.morphKey = workedId;
         if (isLive) {
           det.open = !closedDisclosures.has(workedId);
         } else {
@@ -1411,50 +1371,55 @@
       const strip = document.getElementById("statusStrip");
 
       const prevVal = selectedSessionKey;
-      sel.innerHTML = "";
       const currentConvSessions = HOST_CONV_ID ? cachedSessions.filter(belongsToHostConv) : [];
       const otherSessions = HOST_CONV_ID ? cachedSessions.filter((s) => !belongsToHostConv(s)) : cachedSessions;
+      const selectKey = `${HOST_CONV_ID}|${cachedSessions.map((s) => `${s.session}:${s.state}:${s.currentTask || ""}:${s.model || ""}`).join("\n")}`;
 
-      if (HOST_CONV_ID) {
-        const curOpt = document.createElement("option");
-        curOpt.value = "__current__";
-        curOpt.textContent = currentConvSessions.length
-          ? `当前主对话 (${currentConvSessions.length} 个 Pi 会话)`
-          : "当前主对话（暂无 Pi 会话）";
-        sel.appendChild(curOpt);
-      }
+      if (selectKey !== renderedSelectKey) {
+        renderedSelectKey = selectKey;
+        sel.innerHTML = "";
 
-      const autoOpt = document.createElement("option");
-      autoOpt.value = "__auto__";
-      autoOpt.textContent = cachedSessions.length
-        ? `全部会话 · 最新 (${cachedSessions.length})`
-        : "暂无活跃或历史会话";
-      sel.appendChild(autoOpt);
-
-      if (currentConvSessions.length) {
-        const og = document.createElement("optgroup");
-        og.label = "当前主对话";
-        for (const s of currentConvSessions) {
-          const opt = document.createElement("option");
-          opt.value = s.session;
-          opt.textContent = formatSessionLabel(s);
-          opt.title = `${s.session} · ${s.model || ""}`;
-          og.appendChild(opt);
+        if (HOST_CONV_ID) {
+          const curOpt = document.createElement("option");
+          curOpt.value = "__current__";
+          curOpt.textContent = currentConvSessions.length
+            ? `当前主对话 (${currentConvSessions.length} 个 Pi 会话)`
+            : "当前主对话（暂无 Pi 会话）";
+          sel.appendChild(curOpt);
         }
-        sel.appendChild(og);
-      }
 
-      if (otherSessions.length) {
-        const og = document.createElement("optgroup");
-        og.label = HOST_CONV_ID ? "其他主对话" : "会话列表";
-        for (const s of otherSessions) {
-          const opt = document.createElement("option");
-          opt.value = s.session;
-          opt.textContent = formatSessionLabel(s);
-          opt.title = `${s.session} · ${s.model || ""}`;
-          og.appendChild(opt);
+        const autoOpt = document.createElement("option");
+        autoOpt.value = "__auto__";
+        autoOpt.textContent = cachedSessions.length
+          ? `全部会话 · 最新 (${cachedSessions.length})`
+          : "暂无活跃或历史会话";
+        sel.appendChild(autoOpt);
+
+        if (currentConvSessions.length) {
+          const og = document.createElement("optgroup");
+          og.label = "当前主对话";
+          for (const s of currentConvSessions) {
+            const opt = document.createElement("option");
+            opt.value = s.session;
+            opt.textContent = formatSessionLabel(s);
+            opt.title = `${s.session} · ${s.model || ""}`;
+            og.appendChild(opt);
+          }
+          sel.appendChild(og);
         }
-        sel.appendChild(og);
+
+        if (otherSessions.length) {
+          const og = document.createElement("optgroup");
+          og.label = HOST_CONV_ID ? "其他主对话" : "会话列表";
+          for (const s of otherSessions) {
+            const opt = document.createElement("option");
+            opt.value = s.session;
+            opt.textContent = formatSessionLabel(s);
+            opt.title = `${s.session} · ${s.model || ""}`;
+            og.appendChild(opt);
+          }
+          sel.appendChild(og);
+        }
       }
 
       const defaultChoice = HOST_CONV_ID ? "__current__" : "__auto__";
@@ -1661,14 +1626,14 @@
         } else if (liveKey !== renderedLiveKey || deferredLiveRender) {
           deferredLiveRender = false;
           renderedLiveKey = liveKey;
-          const savedScrolls = new Map();
-          liveContainer.querySelectorAll("[data-scroll-id]").forEach((el) => {
-            if (el.scrollTop > 0) savedScrolls.set(el.dataset.scrollId, el.scrollTop);
-          });
-          liveContainer.innerHTML = "";
+
+          const nextLive = document.createElement("div");
+          nextLive.id = "liveContainer";
+          nextLive.className = "feed-section";
 
           const block = document.createElement("div");
           block.className = "turn-assistant";
+          block.dataset.morphKey = `${current.session}-live-${msgs.length}`;
 
           const meta = document.createElement("div");
           meta.className = "turn-meta";
@@ -1700,12 +1665,29 @@
             p.innerHTML = `<p style="color:var(--pi-muted);">${escHtml(current.activityNote || "正在思考或执行工具...")}</p>`;
             block.appendChild(p);
           }
-          liveContainer.appendChild(block);
+          nextLive.appendChild(block);
 
-          savedScrolls.forEach((top, id) => {
-            const el = liveContainer.querySelector(`[data-scroll-id="${CSS.escape(id)}"]`);
-            if (el) el.scrollTop = top;
-          });
+          if (window.morphdom) {
+            window.morphdom(liveContainer, nextLive, {
+              getNodeKey: (node) => node.id || node.dataset?.morphKey,
+              onBeforeElUpdated: (fromEl, toEl) => {
+                if (fromEl.tagName === "DETAILS" && toEl.tagName === "DETAILS") {
+                  toEl.open = fromEl.open;
+                }
+                return true;
+              },
+            });
+          } else {
+            const savedScrolls = new Map();
+            liveContainer.querySelectorAll("[data-scroll-id]").forEach((el) => {
+              if (el.scrollTop > 0) savedScrolls.set(el.dataset.scrollId, el.scrollTop);
+            });
+            liveContainer.replaceChildren(...nextLive.childNodes);
+            savedScrolls.forEach((top, id) => {
+              const el = liveContainer.querySelector(`[data-scroll-id="${CSS.escape(id)}"]`);
+              if (el) el.scrollTop = top;
+            });
+          }
         }
       } else if (renderedLiveKey) {
         renderedLiveKey = "";
